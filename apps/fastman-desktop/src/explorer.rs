@@ -340,7 +340,7 @@ impl WorkspaceView {
                 let item_count = rows.len();
                 let empty_space_view = cx.weak_entity();
                 el.child(
-                    gpui::uniform_list("explorer-list", item_count, move |range, window, cx| {
+                    uniform_list("explorer-list", item_count, move |range, window, cx| {
                         range
                             .map(|index| render_explorer_row(&rows[index], &weak_view, window, cx))
                             .collect()
@@ -1463,8 +1463,7 @@ fn request_matches(request: &ApiRequest, query: &str) -> bool {
 mod tests {
     use super::{WorkspaceView, request_matches};
     use fastman_core::{ApiRequest, Project, storage::ProjectStore};
-    use gpui::{AnyWindowHandle, Entity, TestAppContext};
-    use gpui_kit::AppContext as _;
+    use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
     use std::time::{Duration, Instant};
 
     fn install_project(

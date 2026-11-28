@@ -3465,7 +3465,7 @@ mod tests {
     use fastman_core::model::{ApiRequest, Folder};
     use fastman_core::secrets::{MemorySecretStore, SecretStore as _};
     use fastman_core::storage::ProjectStore;
-    use gpui::{AppContext, TestAppContext};
+    use gpui_kit::{AppContext, Entity, TestAppContext};
 
     #[test]
     fn fresh_workspace_has_no_sample_requests() {
@@ -3558,7 +3558,7 @@ mod tests {
         run_view_test(check_failed_tree_move);
     }
 
-    fn drain_persistence(cx: &mut TestAppContext, view: &gpui::Entity<WorkspaceView>) {
+    fn drain_persistence(cx: &mut TestAppContext, view: &Entity<WorkspaceView>) {
         loop {
             let worker = cx.update(|cx| view.read(cx).persistence.clone());
             worker.flush_blocking();

@@ -1134,7 +1134,7 @@ mod tests {
         ApiRequest, AssertionRule, CaptureRule, CaptureSource, ChainInputTarget, ChainStep,
         ChainStepOutcome, ProjectStore, RequestChain,
     };
-    use gpui::{AppContext as _, TestAppContext};
+    use gpui_kit::{AppContext as _, TestAppContext};
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::time::{Duration, Instant};

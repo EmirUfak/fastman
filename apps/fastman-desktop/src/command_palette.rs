@@ -648,7 +648,7 @@ impl CommandPaletteView {
     }
 }
 
-fn render_palette_row(entry: &PaletteEntry, shortcut: Option<Kbd>, cx: &App) -> gpui::Div {
+fn render_palette_row(entry: &PaletteEntry, shortcut: Option<Kbd>, cx: &App) -> Div {
     let muted = cx.theme().muted_foreground;
     let badge_bg = cx.theme().secondary;
     let badge_fg = cx.theme().secondary_foreground;

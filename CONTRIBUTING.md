@@ -71,7 +71,7 @@ The automated project-switch test checks saving and conflict handling without op
    - Never run imported requests or scripts automatically.
    - Keep `Auth` credentials out of serialized project JSON (`#[serde(skip)]`) until Fastman integrates with the OS credential store.
    - Never put real credentials or tokens in tests or fixtures.
-6. **Pin GPUI Kit.** Check APIs against `gpui-kit = "=0.10.0"` and don't mix GPUI forks.
+6. **Pin GPUI Kit.** Check APIs against `gpui-kit = "=0.11.0"` (with `gpui-fast`) and don't mix GPUI forks.
 7. **Test your changes.** Add focused unit or integration tests. Avoid `#[allow(...)]` unless it is narrowly justified.
 8. **Measure performance.** Build and benchmark on the target OS rather than assuming.
 

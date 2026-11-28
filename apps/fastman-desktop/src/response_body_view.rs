@@ -683,7 +683,7 @@ mod tests {
         let result = std::thread::Builder::new()
             .stack_size(16 * 1024 * 1024)
             .spawn(|| {
-                let mut cx = gpui::TestAppContext::single();
+                let mut cx = TestAppContext::single();
                 cx.update(gpui_kit::init);
 
                 struct WrapProbe {
@@ -692,12 +692,12 @@ mod tests {
                     hscroll: ScrollHandle,
                 }
 
-                impl gpui::Render for WrapProbe {
+                impl Render for WrapProbe {
                     fn render(
                         &mut self,
-                        _window: &mut gpui::Window,
-                        cx: &mut gpui::Context<Self>,
-                    ) -> impl gpui::IntoElement {
+                        _window: &mut Window,
+                        cx: &mut Context<Self>,
+                    ) -> impl IntoElement {
                         div().size_full().flex().flex_col().child(
                             div().flex_1().min_h_0().overflow_hidden().child(
                                 render_virtual_code_lines(
@@ -726,7 +726,7 @@ mod tests {
                     scroll: UniformListScrollHandle::new(),
                     hscroll: ScrollHandle::new(),
                 });
-                vcx.simulate_resize(gpui::size(px(360.), px(220.)));
+                vcx.simulate_resize(size(px(360.), px(220.)));
                 vcx.update(|window, cx| {
                     window.draw(cx).clear(cx);
                 });
