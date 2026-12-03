@@ -17,6 +17,7 @@ pub(super) async fn run(mut args: impl Iterator<Item = String>) -> Result<i32> {
         (None, None, None, None, None);
     let mut trusted_origins = Vec::new();
     let mut json_output = false;
+    let mut fail_on_http_error = false;
     while let Some(flag) = args.next() {
         let target = match flag.as_str() {
             "--project" => &mut project,
@@ -30,6 +31,10 @@ pub(super) async fn run(mut args: impl Iterator<Item = String>) -> Result<i32> {
             }
             "--json" if !json_output => {
                 json_output = true;
+                continue;
+            }
+            "--fail-on-http-error" if !fail_on_http_error => {
+                fail_on_http_error = true;
                 continue;
             }
             _ => bail!("Unknown or repeated chain option (see --help)"),
@@ -61,6 +66,7 @@ pub(super) async fn run(mut args: impl Iterator<Item = String>) -> Result<i32> {
             primary_origin: &origin,
             trusted_origins: &trusted_origins,
             timeout: Duration::from_secs(300),
+            fail_on_http_error,
         },
         pending(),
     )

@@ -612,18 +612,18 @@ fn shell_quote(value: &str) -> String {
     }
     let mut out = String::with_capacity(value.len() + 4);
     out.push_str("$'");
-    for b in value.bytes() {
-        match b {
-            b'\\' => out.push_str("\\\\"),
-            b'\'' => out.push_str("\\'"),
-            b'\n' => out.push_str("\\n"),
-            b'\r' => out.push_str("\\r"),
-            b'\t' => out.push_str("\\t"),
-            0x00..=0x1f | 0x7f => {
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("\\'"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\x00'..='\x1f' | '\x7f' => {
                 use std::fmt::Write as _;
-                let _ = write!(out, "\\x{b:02x}");
+                let _ = write!(out, "\\x{:02x}", ch as u32);
             }
-            _ => out.push(b as char),
+            _ => out.push(ch),
         }
     }
     out.push('\'');
@@ -1024,6 +1024,15 @@ mod tests {
                 token: "secret".into()
             }
         );
+    }
+
+    #[test]
+    fn to_curl_roundtrip_preserves_multiline_unicode() {
+        let mut request = ApiRequest::new("POST", "Body", "https://example.com");
+        request.body = HttpBody::Text("café ☕\n'quoted' \"double\" \\path\r\n\tend".into());
+
+        let exported = to_curl(&request, &BTreeMap::new()).unwrap();
+        assert_eq!(parse_curl(&exported).unwrap().body, request.body);
     }
 
     #[test]

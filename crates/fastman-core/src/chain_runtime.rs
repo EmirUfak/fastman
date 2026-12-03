@@ -19,6 +19,7 @@ struct RunCapture {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChainRunError {
     UnknownEnvironment,
+    UnexpectedHttpStatus(u16),
     Capture(CaptureFailure),
     TooManyCaptures,
     DuplicateCapture,
@@ -29,6 +30,12 @@ impl fmt::Display for ChainRunError {
         match self {
             Self::UnknownEnvironment => {
                 f.write_str("selected environment does not exist in this project")
+            }
+            Self::UnexpectedHttpStatus(status) => {
+                write!(
+                    f,
+                    "unexpected HTTP {status}; add a status assertion if expected"
+                )
             }
             Self::Capture(err) => err.fmt(f),
             Self::TooManyCaptures => write!(f, "run capture count exceeds {MAX_CAPTURES}"),

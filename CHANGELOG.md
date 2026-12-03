@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `chain run --fail-on-http-error` treats unexpected HTTP 4xx/5xx as assertion failures in CI.
+
+### Fixed
+- Responses of exactly 2 MiB are no longer reported as truncated.
+- Copy as cURL preserves Unicode in multiline bodies.
+
 ## [0.4.1] - 2026-11-27
 
 ### Added

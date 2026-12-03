@@ -536,6 +536,7 @@ impl ChainSheet {
                     primary_origin: &origin,
                     trusted_origins: &trusted,
                     timeout: Duration::from_secs(300),
+                    fail_on_http_error: false,
                 },
                 async {
                     let _ = cancelled.await;

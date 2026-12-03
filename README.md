@@ -78,8 +78,10 @@ cargo run -p fastman-cli -- list
 cargo run -p fastman-cli -- import-collection ./my_collection.json
 cargo run -p fastman-cli -- send [--raw] [--env <name-or-id>] <project-uuid> <request-uuid>
 cargo run -p fastman-cli -- chain list --project <project-uuid> [--json]
-cargo run -p fastman-cli -- chain run --project <project-uuid> --chain <chain-uuid> --origin <https://api.example.com> [--env <name-or-id>] [--json]
+cargo run -p fastman-cli -- chain run --project <project-uuid> --chain <chain-uuid> --origin <https://api.example.com> [--env <name-or-id>] [--fail-on-http-error] [--json]
 ```
+
+For CI, `--fail-on-http-error` makes HTTP 4xx/5xx fail the step and return exit code `4` unless a status assertion expects that code and the other checks pass. Steps marked `always_run` can still run after a failure.
 
 Importing a collection creates a new project and never runs any requests or scripts. If the collection contains secrets, you must pass either `--strip-secrets` or `--allow-plaintext-secrets`. Terminal control characters in output are escaped unless you pass `send --raw`.
 

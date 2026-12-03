@@ -601,10 +601,6 @@ impl HttpEngine {
                 break;
             }
             received.extend_from_slice(&chunk);
-            if received.len() == MAX_RESPONSE_BYTES {
-                truncated = true;
-                break;
-            }
         }
         let body_finished = Instant::now();
         let download_ms = body_finished

@@ -45,6 +45,18 @@ fn chain_exit_codes_environment_and_redacted_summaries() {
     asserting
         .steps
         .extend([assertion_step, ChainStep::new(&step.request_id)]);
+    let mut expected_error = RequestChain::new("Expected HTTP error");
+    let mut expected_step = step.clone();
+    expected_step
+        .assertions
+        .push(AssertionRule::Status { expected: 404 });
+    expected_error.steps.push(expected_step);
+    let mut cleanup_chain = RequestChain::new("Always run cleanup");
+    let mut cleanup = ChainStep::new(&step.request_id);
+    cleanup.always_run = true;
+    cleanup_chain
+        .steps
+        .extend([step.clone(), ChainStep::new(&step.request_id), cleanup]);
     let mut capturing = RequestChain::new("Capture failure");
     let mut capture_step = step.clone();
     capture_step.captures.push(CaptureRule {
@@ -56,13 +68,27 @@ fn chain_exit_codes_environment_and_redacted_summaries() {
         sensitive: true,
     });
     capturing.steps.push(capture_step);
-    project
-        .chains
-        .extend([passing.clone(), asserting.clone(), capturing.clone()]);
+    project.chains.extend([
+        passing.clone(),
+        asserting.clone(),
+        expected_error.clone(),
+        cleanup_chain.clone(),
+        capturing.clone(),
+    ]);
     store.save(&project).unwrap();
     let server = std::thread::spawn(move || {
         listener.set_nonblocking(true).unwrap();
-        for should_respond in [true, true, true, false] {
+        for status in [
+            Some("200 OK"),
+            Some("500 Internal Server Error"),
+            Some("500 Internal Server Error"),
+            Some("200 OK"),
+            Some("500 Internal Server Error"),
+            Some("404 Not Found"),
+            Some("200 OK"),
+            Some("200 OK"),
+            None,
+        ] {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             let mut stream = loop {
                 match listener.accept() {
@@ -90,8 +116,8 @@ fn chain_exit_codes_environment_and_redacted_summaries() {
             let request = String::from_utf8(request).unwrap();
             assert!(request.starts_with("GET /staging HTTP/"));
             assert!(request.contains(&format!("x-api-key: {secret}\r\n")));
-            if should_respond {
-                write!(stream, "HTTP/1.1 200 OK\r\nConnection: close\r\nSet-Cookie: token={secret}\r\nContent-Length: {}\r\n\r\n{secret}", secret.len()).unwrap();
+            if let Some(status) = status {
+                write!(stream, "HTTP/1.1 {status}\r\nConnection: close\r\nSet-Cookie: token={secret}\r\nContent-Length: {}\r\n\r\n{secret}", secret.len()).unwrap();
             }
         }
     });
@@ -120,10 +146,30 @@ fn chain_exit_codes_environment_and_redacted_summaries() {
         assert!(!String::from_utf8_lossy(&output.stderr).contains(secret));
         output
     };
-    let passed = run(&passing.id, "staging", &[]);
+    let strict = "--fail-on-http-error";
+    let passed = run(&passing.id, "staging", &[strict]);
     assert_eq!(passed.status.code(), Some(0));
     assert!(String::from_utf8_lossy(&passed.stdout).contains("Step 1: passed"));
-    let failed = run(&asserting.id, "staging", &["--json"]);
+    let legacy = run(&passing.id, "staging", &[]);
+    assert_eq!(legacy.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&legacy.stdout).contains("HTTP 500"));
+    let failed = run(&cleanup_chain.id, "staging", &[strict, "--json"]);
+    assert_eq!(failed.status.code(), Some(4));
+    let report: serde_json::Value = serde_json::from_slice(&failed.stdout).unwrap();
+    assert_eq!(report["exit_code"], 4);
+    assert_eq!(report["steps"][0]["state"], "failed");
+    assert_eq!(report["steps"][0]["failure"], "assertion");
+    assert_eq!(report["steps"][0]["response"]["status"], 500);
+    assert_eq!(report["steps"][1]["state"], "skipped");
+    assert_eq!(report["steps"][2]["state"], "passed");
+    let failed = run(&passing.id, "staging", &[strict]);
+    assert_eq!(failed.status.code(), Some(4));
+    assert!(String::from_utf8_lossy(&failed.stdout).contains("unexpected HTTP 500"));
+    assert_eq!(
+        run(&expected_error.id, "staging", &[strict]).status.code(),
+        Some(0)
+    );
+    let failed = run(&asserting.id, "staging", &[strict, "--json"]);
     assert_eq!(failed.status.code(), Some(4));
     let report: serde_json::Value = serde_json::from_slice(&failed.stdout).unwrap();
     assert_eq!(report["steps"][0]["failure"], "assertion");

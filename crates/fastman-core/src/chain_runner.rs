@@ -1,7 +1,7 @@
 use crate::captures::{MAX_CAPTURE_NAME_BYTES, MAX_CAPTURES};
 use crate::security::is_valid_http_method;
 use crate::template::inspect_request;
-use crate::{Auth, CaptureSource, ChainInputTarget, ChainStep, RequestChain};
+use crate::{AssertionRule, Auth, CaptureSource, ChainInputTarget, ChainStep, RequestChain};
 use crate::{
     CaptureFailure, ChainRunContext, ChainRunError, HttpEngine, HttpError, Project, SecretStore,
 };
@@ -156,6 +156,8 @@ pub struct ChainRunOptions<'a> {
     pub trusted_origins: &'a [String],
     /// Budget for the whole run, capped at five minutes. Zero expires immediately.
     pub timeout: Duration,
+    /// Fail on HTTP 4xx/5xx if the step has no explicit status assertion.
+    pub fail_on_http_error: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -209,6 +211,7 @@ pub async fn run_chain(
             primary_origin,
             trusted_origins,
             timeout: MAX_RUN_TIME,
+            fail_on_http_error: false,
         },
         pending(),
     )
@@ -409,8 +412,18 @@ pub async fn run_chain_observed(
                             bytes_received: response.bytes_received,
                             truncated: response.truncated,
                         });
-                        let checked = context.apply_step_response(&step, &response);
                         let status = response.status;
+                        let checked = if options.fail_on_http_error
+                            && (400..600).contains(&status)
+                            && !step
+                                .assertions
+                                .iter()
+                                .any(|rule| matches!(rule, AssertionRule::Status { .. }))
+                        {
+                            Err(ChainRunError::UnexpectedHttpStatus(status))
+                        } else {
+                            context.apply_step_response(&step, &response)
+                        };
                         received = Some(response);
                         match checked {
                             _ if Instant::now() >= deadline => {
@@ -438,7 +451,8 @@ pub async fn run_chain_observed(
                             }
                             Err(error) => {
                                 failure = Some(match &error {
-                                    ChainRunError::Capture(CaptureFailure::Assertion(_)) => {
+                                    ChainRunError::UnexpectedHttpStatus(_)
+                                    | ChainRunError::Capture(CaptureFailure::Assertion(_)) => {
                                         ChainFailure::Assertion
                                     }
                                     _ => ChainFailure::Capture,
@@ -537,7 +551,7 @@ async fn send_step(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ApiRequest, AssertionRule, CaptureRule, CaptureSource, MemorySecretStore};
+    use crate::{ApiRequest, CaptureRule, CaptureSource, MemorySecretStore};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -607,6 +621,7 @@ mod tests {
                     primary_origin: &origin,
                     trusted_origins: &[],
                     timeout: budget,
+                    fail_on_http_error: false,
                 },
                 cancel,
             );
@@ -653,6 +668,7 @@ mod tests {
                 primary_origin: &origin,
                 trusted_origins: &[],
                 timeout: Duration::from_secs(5),
+                fail_on_http_error: false,
             },
             pending(),
         )

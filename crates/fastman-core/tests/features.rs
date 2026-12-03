@@ -195,10 +195,15 @@ async fn form_body_and_invalid_requests() {
 
 #[tokio::test]
 async fn response_limit_and_non_utf8_are_reported() {
-    for (body, expected_bytes, truncated) in [
-        (vec![b'x'; 2 * 1024 * 1024 + 1], 2 * 1024 * 1024, true),
-        (vec![0xff, 0xfe], 2, false),
+    const LIMIT: usize = 2 * 1024 * 1024;
+    for (body, truncated) in [
+        (vec![b'x'; LIMIT - 1], false),
+        (vec![b'x'; LIMIT], false),
+        (vec![b'x'; LIMIT + 1], true),
+        (vec![0xff, 0xfe], false),
     ] {
+        let expected_bytes = body.len().min(LIMIT);
+        let is_utf8 = std::str::from_utf8(&body).is_ok();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
@@ -206,12 +211,20 @@ async fn response_limit_and_non_utf8_are_reported() {
             let mut buffer = [0; 1024];
             let _ = stream.read(&mut buffer).await.unwrap();
             let header = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{expected_bytes:x}\r\n"
             );
             stream.write_all(header.as_bytes()).await.unwrap();
-            // A client may close the connection after it reaches the limit.
-            let _ = stream.write_all(&body).await;
+            stream.write_all(&body[..expected_bytes]).await.unwrap();
+            let end = if truncated {
+                b"\r\n1\r\nx\r\n0\r\n\r\n".as_slice()
+            } else {
+                b"\r\n0\r\n\r\n"
+            };
+            // The client may close as soon as it detects an extra byte.
+            let sent = stream.write_all(end).await;
+            if !truncated {
+                sent.unwrap();
+            }
         });
         let request = ApiRequest::new("GET", "response", format!("http://{addr}"));
         let response = HttpEngine::new()
@@ -221,7 +234,9 @@ async fn response_limit_and_non_utf8_are_reported() {
             .unwrap();
         assert_eq!(response.bytes_received, expected_bytes);
         assert_eq!(response.truncated, truncated);
-        if !truncated {
+        if is_utf8 {
+            assert_eq!(response.body.len(), expected_bytes);
+        } else {
             assert!(response.body.contains("non-UTF8 response"));
             assert!(response.body.contains("ff fe"));
         }
