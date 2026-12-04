@@ -5,8 +5,8 @@ mod rules;
 use crate::WorkspaceView;
 use crate::theme::{dot_indicator, svg_icon};
 use fastman_core::{
-    CaptureRule, CaptureSource, ChainInput, ChainInputTarget, ChainRunOptions, ChainStep,
-    ChainStepOutcome, ChainStepReport, Folder, Project, RequestChain,
+    CHAIN_SCHEMA_VERSION, CaptureRule, CaptureSource, ChainInput, ChainInputTarget,
+    ChainRunOptions, ChainStep, ChainStepOutcome, ChainStepReport, Folder, Project, RequestChain,
     chain_runner::{MAX_CHAIN_STEPS, run_chain_observed},
     validate_chain_inputs,
 };
@@ -417,6 +417,7 @@ impl ChainSheet {
         let chain = RequestChain {
             id: self.chain_id.clone(),
             name,
+            version: CHAIN_SCHEMA_VERSION,
             steps,
         };
         validate_chain_inputs(&chain).map_err(|error| error.to_string())?;

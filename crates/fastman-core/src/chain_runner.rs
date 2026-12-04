@@ -1,4 +1,4 @@
-use crate::captures::{MAX_CAPTURE_NAME_BYTES, MAX_CAPTURES};
+use crate::captures::{MAX_CAPTURE_NAME_BYTES, MAX_CAPTURES, valid_json_pointer};
 use crate::security::is_valid_http_method;
 use crate::template::inspect_request;
 use crate::{AssertionRule, Auth, CaptureSource, ChainInputTarget, ChainStep, RequestChain};
@@ -57,6 +57,28 @@ fn input_sources(chain: &RequestChain) -> Result<BTreeSet<(String, String)>, Cha
                 || targets.contains(&ChainInputTarget::BasicPassword))
         {
             return Err(invalid("choose either bearer or basic authentication"));
+        }
+        let mut capture_names = BTreeSet::new();
+        for rule in &step.captures {
+            let valid_source = match &rule.source {
+                CaptureSource::JsonField { pointer }
+                | CaptureSource::LinkedJsonField { pointer } => valid_json_pointer(pointer),
+                CaptureSource::Status | CaptureSource::Header { .. } => true,
+            };
+            if !valid_source
+                || !valid_capture_name(&rule.name)
+                || !capture_names.insert(rule.name.as_str())
+                || capture_names.len() > MAX_CAPTURES
+            {
+                return Err(invalid("invalid, duplicate, or too many capture rules"));
+            }
+        }
+        for rule in &step.assertions {
+            if let AssertionRule::JsonField { pointer, .. } = rule
+                && !valid_json_pointer(pointer)
+            {
+                return Err(invalid("invalid JSON pointer in assertion"));
+            }
         }
         earlier.insert(
             step.id.as_str(),
@@ -551,7 +573,7 @@ async fn send_step(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ApiRequest, CaptureRule, CaptureSource, MemorySecretStore};
+    use crate::{ApiRequest, CHAIN_SCHEMA_VERSION, CaptureRule, CaptureSource, MemorySecretStore};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -576,9 +598,58 @@ mod tests {
         project.chains.push(RequestChain {
             id: "fixture".into(),
             name: "Fixture".into(),
+            version: CHAIN_SCHEMA_VERSION,
             steps,
         });
         project
+    }
+
+    #[test]
+    fn validates_capture_rules_and_selectors_before_execution() {
+        let valid_chain = || {
+            let mut chain = RequestChain::new("Validation");
+            let mut login = ChainStep::new("request");
+            login.id = "login".into();
+            login.captures.push(CaptureRule {
+                name: "token".into(),
+                source: CaptureSource::JsonField {
+                    pointer: "/access_token".into(),
+                },
+                required: true,
+                sensitive: true,
+            });
+            chain.steps.push(login);
+            let mut profile = ChainStep::new("request");
+            profile.id = "profile".into();
+            chain.steps.push(profile);
+            chain
+        };
+        assert!(validate_chain_inputs(&valid_chain()).is_ok());
+
+        let mut invalid = valid_chain();
+        invalid.steps[0].captures[0].source = CaptureSource::LinkedJsonField {
+            pointer: "access_token".into(),
+        };
+        assert!(validate_chain_inputs(&invalid).is_err());
+        invalid.steps[0].captures[0].source = CaptureSource::JsonField {
+            pointer: "/a~2b".into(),
+        };
+        assert!(validate_chain_inputs(&invalid).is_err());
+
+        let mut invalid = valid_chain();
+        invalid.steps[0].captures[0].name.clear();
+        assert!(validate_chain_inputs(&invalid).is_err());
+        let mut invalid = valid_chain();
+        let duplicate = invalid.steps[0].captures[0].clone();
+        invalid.steps[0].captures.push(duplicate);
+        assert!(validate_chain_inputs(&invalid).is_err());
+
+        let mut invalid = valid_chain();
+        invalid.steps[0].assertions.push(AssertionRule::JsonField {
+            pointer: "missing-slash".into(),
+            expected: serde_json::json!(1),
+        });
+        assert!(validate_chain_inputs(&invalid).is_err());
     }
 
     #[tokio::test]
@@ -794,6 +865,7 @@ mod tests {
         project.chains.push(RequestChain {
             id: "chain".into(),
             name: "Workflow".into(),
+            version: CHAIN_SCHEMA_VERSION,
             steps: vec![
                 first,
                 step(1, &profile),
@@ -949,6 +1021,7 @@ mod tests {
         project.chains.push(RequestChain {
             id: "crud".into(),
             name: "CRUD".into(),
+            version: CHAIN_SCHEMA_VERSION,
             steps: vec![step_create, step_check, step_delete],
         });
 

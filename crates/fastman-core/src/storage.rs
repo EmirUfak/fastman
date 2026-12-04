@@ -1,7 +1,10 @@
-use crate::model::{ApiRequest, Folder, MAX_FOLDER_DEPTH, Project, SCHEMA_VERSION, SecretRef};
+use crate::chain_runner::validate_chain_inputs;
+use crate::model::{
+    ApiRequest, CHAIN_SCHEMA_VERSION, Folder, MAX_FOLDER_DEPTH, Project, SCHEMA_VERSION, SecretRef,
+};
 use crate::secrets::{validate_env_var_name, validate_secret_key};
 use crate::security::{is_valid_http_method, sha256};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -668,6 +671,13 @@ fn validate_project(project: &Project) -> Result<()> {
         if chain.name.trim().is_empty() {
             bail!("Chain name is empty");
         }
+        if chain.version == 0 || chain.version > CHAIN_SCHEMA_VERSION {
+            bail!(
+                "Chain '{}' has unsupported schema version {}",
+                chain.id,
+                chain.version
+            );
+        }
         let mut step_ids = HashSet::new();
         for step in &chain.steps {
             register_id(&mut step_ids, &step.id, "chain step")
@@ -681,6 +691,8 @@ fn validate_project(project: &Project) -> Result<()> {
                 );
             }
         }
+        validate_chain_inputs(chain)
+            .map_err(|error| anyhow!("Chain '{}' is invalid: {error}", chain.id))?;
     }
     Ok(())
 }
@@ -1214,6 +1226,7 @@ mod tests {
         project.chains.push(RequestChain {
             id: "chain".into(),
             name: "Profile checks".into(),
+            version: CHAIN_SCHEMA_VERSION,
             steps: vec![first, second],
         });
         store.save(&project).unwrap();
@@ -1240,6 +1253,83 @@ mod tests {
         fs::write(path, serde_json::to_vec(&project).unwrap()).unwrap();
         let error = store.load(&project.id).unwrap_err();
         assert!(format!("{error:#}").contains("references missing request"));
+    }
+
+    #[test]
+    fn legacy_chains_default_to_v1_and_migrate_on_save() {
+        use crate::{ChainStep, RequestChain};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = ProjectStore::at(dir.path());
+        let mut project = Project::new("Legacy");
+        let request = ApiRequest::new("GET", "fixture", "https://example.com");
+        let request_id = request.id.clone();
+        project.collections[0].requests.push(request);
+        let mut step = ChainStep::new(&request_id);
+        step.id = "only".into();
+        project.chains.push(RequestChain {
+            id: "legacy".into(),
+            name: "Legacy chain".into(),
+            version: CHAIN_SCHEMA_VERSION,
+            steps: vec![step],
+        });
+
+        let mut legacy = serde_json::to_value(&project).unwrap();
+        legacy["chains"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("version");
+        let project_dir = dir.path().join(&project.id);
+        fs::create_dir_all(&project_dir).unwrap();
+        let path = project_dir.join("project.json");
+        fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+
+        let loaded = store.load(&project.id).unwrap();
+        assert_eq!(loaded.chains[0].version, CHAIN_SCHEMA_VERSION);
+        store.save(&loaded).unwrap();
+        let migrated: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(migrated["chains"][0]["version"], CHAIN_SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn chain_version_and_links_are_validated_on_load_and_save() {
+        use crate::{ChainStep, RequestChain};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = ProjectStore::at(dir.path());
+        let mut project = Project::new("Bad chain");
+        let request = ApiRequest::new("GET", "fixture", "https://example.com");
+        let request_id = request.id.clone();
+        project.collections[0].requests.push(request);
+        project.chains.push(RequestChain {
+            id: "bad".into(),
+            name: "Bad".into(),
+            version: CHAIN_SCHEMA_VERSION,
+            steps: vec![ChainStep::new(&request_id)],
+        });
+        let project_dir = dir.path().join(&project.id);
+        fs::create_dir_all(&project_dir).unwrap();
+        let path = project_dir.join("project.json");
+
+        let mut future = serde_json::to_value(&project).unwrap();
+        future["chains"][0]["version"] = serde_json::json!(CHAIN_SCHEMA_VERSION + 1);
+        fs::write(&path, serde_json::to_vec(&future).unwrap()).unwrap();
+        let error = store.load(&project.id).unwrap_err();
+        assert!(format!("{error:#}").contains("unsupported schema version"));
+
+        let mut broken = serde_json::to_value(&project).unwrap();
+        broken["chains"][0]["steps"][0]["inputs"] = serde_json::json!([{
+            "source_step_id": "missing-step",
+            "capture_name": "token",
+            "target": {"kind": "variable", "name": "token"}
+        }]);
+        fs::write(&path, serde_json::to_vec(&broken).unwrap()).unwrap();
+        let error = store.load(&project.id).unwrap_err();
+        assert!(format!("{error:#}").contains("input must come from an earlier enabled node"));
+
+        let broken_project: Project = serde_json::from_value(broken).unwrap();
+        assert!(store.save(&broken_project).is_err());
     }
 
     #[test]

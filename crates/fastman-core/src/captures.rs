@@ -6,6 +6,27 @@ pub(crate) const MAX_CAPTURES: usize = 64;
 pub(crate) const MAX_CAPTURE_NAME_BYTES: usize = 128;
 const MAX_CAPTURE_VALUE_BYTES: usize = 16 * 1024;
 
+/// RFC 6901 pointer syntax: empty selects the root; `~` must escape `0` or `1`.
+pub(crate) fn valid_json_pointer(pointer: &str) -> bool {
+    if pointer.is_empty() {
+        return true;
+    }
+    let mut chars = pointer.chars();
+    if chars.next() != Some('/') {
+        return false;
+    }
+    loop {
+        match chars.next() {
+            None => return true,
+            Some('~') => match chars.next() {
+                Some('0' | '1') => {}
+                _ => return false,
+            },
+            Some(_) => {}
+        }
+    }
+}
+
 /// Runtime-only value. Deliberately does not implement `Debug` or serialization.
 pub struct CapturedValue {
     pub name: String,
@@ -132,6 +153,16 @@ mod tests {
     use super::*;
     use crate::{AssertionError, AssertionRule};
     use serde_json::json;
+
+    #[test]
+    fn json_pointer_syntax_is_checked() {
+        for pointer in ["", "/", "/a", "/a/b", "/a~0b", "/a~1b", "/~01"] {
+            assert!(valid_json_pointer(pointer), "{pointer}");
+        }
+        for pointer in ["a", "/a~", "/a~2", "/a~3b", "a/b"] {
+            assert!(!valid_json_pointer(pointer), "{pointer}");
+        }
+    }
 
     fn login() -> (ChainStep, HttpResponse) {
         let step = serde_json::from_value(json!({

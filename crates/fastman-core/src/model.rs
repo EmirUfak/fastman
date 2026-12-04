@@ -1,10 +1,14 @@
 use crate::secrets::{ResolvedVariables, SecretStore};
 use anyhow::bail;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+};
 use uuid::Uuid;
 
 pub const SCHEMA_VERSION: u32 = 1;
+pub const CHAIN_SCHEMA_VERSION: u32 = 1;
 pub const MAX_FOLDER_DEPTH: usize = 32;
 
 fn new_id() -> String {
@@ -40,7 +44,7 @@ pub enum HttpBody {
 
 /// Authentication is currently session-only. It is intentionally excluded from
 /// serialized projects until an OS keychain-backed persistence layer exists.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub enum Auth {
     #[default]
     None,
@@ -59,6 +63,19 @@ pub enum Auth {
         name: String,
         value: String,
     },
+}
+
+// Credentials must never reach panic messages, logs, or test failure output.
+impl fmt::Debug for Auth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::None => f.write_str("None"),
+            Self::Basic { .. } => f.write_str("Basic { <REDACTED> }"),
+            Self::Bearer { .. } => f.write_str("Bearer { <REDACTED> }"),
+            Self::ApiKeyHeader { .. } => f.write_str("ApiKeyHeader { <REDACTED> }"),
+            Self::ApiKeyQuery { .. } => f.write_str("ApiKeyQuery { <REDACTED> }"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -318,8 +335,15 @@ impl Environment {
 pub struct RequestChain {
     pub id: String,
     pub name: String,
+    /// Legacy chains omit this field and are treated as version 1 on load.
+    #[serde(default = "default_chain_version")]
+    pub version: u32,
     #[serde(default)]
     pub steps: Vec<ChainStep>,
+}
+
+fn default_chain_version() -> u32 {
+    CHAIN_SCHEMA_VERSION
 }
 
 impl RequestChain {
@@ -327,6 +351,7 @@ impl RequestChain {
         Self {
             id: new_id(),
             name: name.into(),
+            version: CHAIN_SCHEMA_VERSION,
             steps: Vec::new(),
         }
     }
@@ -1161,6 +1186,44 @@ mod tests {
             serde_json::from_str::<ApiRequest>(&bytes).unwrap().auth,
             Auth::None
         );
+    }
+
+    #[test]
+    fn credentials_are_redacted_in_debug() {
+        let auths = [
+            Auth::Basic {
+                username: "user-canary".into(),
+                password: "password-canary".into(),
+            },
+            Auth::Bearer {
+                token: "bearer-canary".into(),
+            },
+            Auth::ApiKeyHeader {
+                name: "header-canary".into(),
+                value: "value-canary".into(),
+            },
+            Auth::ApiKeyQuery {
+                name: "query-canary".into(),
+                value: "query-value-canary".into(),
+            },
+        ];
+        for auth in auths {
+            let mut request = ApiRequest::new("GET", "test", "https://example.com");
+            request.auth = auth;
+            let debug = format!("{request:?}");
+            assert!(debug.contains("<REDACTED>"), "{debug}");
+            for canary in [
+                "user-canary",
+                "password-canary",
+                "bearer-canary",
+                "header-canary",
+                "value-canary",
+                "query-canary",
+                "query-value-canary",
+            ] {
+                assert!(!debug.contains(canary), "{debug}");
+            }
+        }
     }
 
     #[test]

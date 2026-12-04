@@ -97,11 +97,25 @@ pub fn make_keychain_key(project_id: &str, scope: &str) -> String {
 }
 
 /// Effective plain and secret variable values resolved for an active project/environment.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct ResolvedVariables {
     pub values: BTreeMap<String, String>,
     pub secret_names: HashSet<String>,
     pub unresolved_secrets: BTreeMap<String, String>,
+}
+
+// Values include secrets and response-derived captures; log names, never values.
+impl fmt::Debug for ResolvedVariables {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResolvedVariables")
+            .field("names", &self.values.keys().collect::<Vec<_>>())
+            .field("secret_names", &self.secret_names)
+            .field(
+                "unresolved",
+                &self.unresolved_secrets.keys().collect::<Vec<_>>(),
+            )
+            .finish()
+    }
 }
 
 impl ResolvedVariables {
@@ -124,10 +138,23 @@ impl ResolvedVariables {
 }
 
 /// Ordered credential store updates paired with saving `project.json`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct SecretChangePlan {
     pub writes: Vec<(String, String)>,
     pub deletes_after_commit: Vec<String>,
+}
+
+// Writes hold plaintext values pending a keyring commit; show only their keys.
+impl fmt::Debug for SecretChangePlan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SecretChangePlan")
+            .field(
+                "writes",
+                &self.writes.iter().map(|(key, _)| key).collect::<Vec<_>>(),
+            )
+            .field("deletes_after_commit", &self.deletes_after_commit)
+            .finish()
+    }
 }
 
 impl SecretChangePlan {
@@ -700,6 +727,39 @@ mod tests {
         store.delete(&key).unwrap();
         assert_eq!(store.get(&key).unwrap(), None);
         store.delete(&key).unwrap();
+    }
+
+    #[test]
+    fn runtime_secret_values_are_redacted_in_debug() {
+        let resolved = ResolvedVariables {
+            values: BTreeMap::from([
+                ("plain".into(), "plain-canary".into()),
+                ("secret".into(), "secret-canary".into()),
+            ]),
+            secret_names: HashSet::from(["secret".into()]),
+            unresolved_secrets: BTreeMap::from([(
+                "missing".into(),
+                "error-canary: credential store unavailable".into(),
+            )]),
+        };
+        let plan = SecretChangePlan {
+            writes: vec![("fastman:project:base:key".into(), "write-canary".into())],
+            deletes_after_commit: vec!["fastman:project:base:old".into()],
+        };
+        for debug in [format!("{resolved:?}"), format!("{plan:?}")] {
+            for canary in [
+                "plain-canary",
+                "secret-canary",
+                "error-canary",
+                "write-canary",
+            ] {
+                assert!(!debug.contains(canary), "{debug}");
+            }
+        }
+        let resolved_debug = format!("{resolved:?}");
+        assert!(resolved_debug.contains("plain"));
+        assert!(resolved_debug.contains("secret"));
+        assert!(format!("{plan:?}").contains("fastman:project:base:key"));
     }
 
     #[test]
