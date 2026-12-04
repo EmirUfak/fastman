@@ -5,6 +5,7 @@ use std::fmt;
 pub(crate) const MAX_CAPTURES: usize = 64;
 pub(crate) const MAX_CAPTURE_NAME_BYTES: usize = 128;
 const MAX_CAPTURE_VALUE_BYTES: usize = 16 * 1024;
+const MAX_CAPTURE_TOTAL_BYTES: usize = 256 * 1024;
 
 /// RFC 6901 pointer syntax: empty selects the root; `~` must escape `0` or `1`.
 pub(crate) fn valid_json_pointer(pointer: &str) -> bool {
@@ -85,7 +86,9 @@ impl fmt::Display for CaptureError {
             Self::MissingValue => f.write_str("required value is missing"),
             Self::TruncatedBody => f.write_str("response body was truncated"),
             Self::MalformedJson => f.write_str("response body is not valid JSON"),
-            Self::TooLarge => f.write_str("capture name or value exceeds its size limit"),
+            Self::TooLarge => {
+                f.write_str("capture name, value, or total captured bytes exceeds its size limit")
+            }
         }
     }
 }
@@ -103,6 +106,7 @@ pub fn capture_step_response(
         return Err(CaptureFailure::TooManyRules);
     }
     let mut captured = Vec::new();
+    let mut total_bytes: usize = 0;
     let mut json = None;
     for (rule_index, rule) in step.captures.iter().enumerate() {
         let failure = |reason| CaptureFailure::Extraction { rule_index, reason };
@@ -130,11 +134,14 @@ pub fn capture_step_response(
         };
         match value {
             Some(value) => {
+                let value_bytes = value.to_string().len();
                 if rule.name.len() > MAX_CAPTURE_NAME_BYTES
-                    || value.to_string().len() > MAX_CAPTURE_VALUE_BYTES
+                    || value_bytes > MAX_CAPTURE_VALUE_BYTES
+                    || total_bytes.saturating_add(value_bytes) > MAX_CAPTURE_TOTAL_BYTES
                 {
                     return Err(failure(CaptureError::TooLarge));
                 }
+                total_bytes += value_bytes;
                 captured.push(CapturedValue {
                     name: rule.name.clone(),
                     value,
@@ -151,7 +158,7 @@ pub fn capture_step_response(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{AssertionError, AssertionRule};
+    use crate::{AssertionError, AssertionRule, CaptureRule};
     use serde_json::json;
 
     #[test]
@@ -193,6 +200,37 @@ mod tests {
             truncated: false,
         };
         (step, response)
+    }
+
+    #[test]
+    fn capture_total_budget_is_enforced_atomically() {
+        let mut fields = serde_json::Map::new();
+        let mut step = ChainStep::new("request");
+        step.id = "login".into();
+        for index in 0..32 {
+            fields.insert(format!("k{index}"), json!("x".repeat(9000)));
+            step.captures.push(CaptureRule {
+                name: format!("v{index}"),
+                source: CaptureSource::JsonField {
+                    pointer: format!("/k{index}"),
+                },
+                required: true,
+                sensitive: true,
+            });
+        }
+        let body = serde_json::to_string(&Value::Object(fields)).unwrap();
+        let (_, mut response) = login();
+        response.body = body;
+        assert!(matches!(
+            capture_step_response(&step, &response),
+            Err(CaptureFailure::Extraction {
+                reason: CaptureError::TooLarge,
+                ..
+            })
+        ));
+
+        step.captures.truncate(28);
+        assert_eq!(capture_step_response(&step, &response).unwrap().len(), 28);
     }
 
     #[test]
