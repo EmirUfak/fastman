@@ -445,10 +445,19 @@ pub enum AssertionRule {
     Status {
         expected: u16,
     },
+    /// Inclusive status range, e.g. 200..=299.
+    StatusRange {
+        min: u16,
+        max: u16,
+    },
     /// Header names are case-insensitive; any matching value satisfies the rule.
     Header {
         name: String,
         expected: String,
+    },
+    /// Passes when a case-insensitive header name is present, regardless of value.
+    HeaderPresent {
+        name: String,
     },
     /// RFC 6901 JSON Pointer. An empty pointer selects the root.
     JsonField {

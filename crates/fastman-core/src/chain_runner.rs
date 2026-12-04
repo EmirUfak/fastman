@@ -74,10 +74,18 @@ fn input_sources(chain: &RequestChain) -> Result<BTreeSet<(String, String)>, Cha
             }
         }
         for rule in &step.assertions {
-            if let AssertionRule::JsonField { pointer, .. } = rule
-                && !valid_json_pointer(pointer)
-            {
-                return Err(invalid("invalid JSON pointer in assertion"));
+            let invalid_rule = match rule {
+                AssertionRule::JsonField { pointer, .. } => !valid_json_pointer(pointer),
+                AssertionRule::StatusRange { min, max } => {
+                    min > max || !(100..=999).contains(min) || !(100..=999).contains(max)
+                }
+                AssertionRule::Header { name, .. } | AssertionRule::HeaderPresent { name } => {
+                    name.trim().is_empty()
+                }
+                AssertionRule::Status { .. } | AssertionRule::Latency { .. } => false,
+            };
+            if invalid_rule {
+                return Err(invalid("invalid assertion rule"));
             }
         }
         earlier.insert(
@@ -649,6 +657,19 @@ mod tests {
             pointer: "missing-slash".into(),
             expected: serde_json::json!(1),
         });
+        assert!(validate_chain_inputs(&invalid).is_err());
+
+        let mut invalid = valid_chain();
+        invalid.steps[0]
+            .assertions
+            .push(AssertionRule::StatusRange { min: 400, max: 399 });
+        assert!(validate_chain_inputs(&invalid).is_err());
+        let mut invalid = valid_chain();
+        invalid.steps[0]
+            .assertions
+            .push(AssertionRule::HeaderPresent {
+                name: String::new(),
+            });
         assert!(validate_chain_inputs(&invalid).is_err());
     }
 

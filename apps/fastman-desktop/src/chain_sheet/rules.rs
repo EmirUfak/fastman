@@ -7,7 +7,9 @@ use gpui_kit::*;
 #[derive(Clone, Copy)]
 pub(super) enum Kind {
     Status,
+    StatusRange,
     Header,
+    HeaderPresent,
     Json,
     Latency,
     CaptureStatus,
@@ -22,7 +24,9 @@ impl Kind {
     pub(super) fn label(self) -> &'static str {
         match self {
             Self::Status | Self::CaptureStatus => "HTTP status",
+            Self::StatusRange => "Status range",
             Self::Header | Self::CaptureHeader => "Response header",
+            Self::HeaderPresent => "Header exists",
             Self::Json | Self::CaptureJson => "JSON field",
             Self::Latency => "Response time",
         }
@@ -30,8 +34,8 @@ impl Kind {
 
     pub(super) fn short_tag(self) -> &'static str {
         match self {
-            Self::Status | Self::CaptureStatus => "Status",
-            Self::Header | Self::CaptureHeader => "Header",
+            Self::Status | Self::CaptureStatus | Self::StatusRange => "Status",
+            Self::Header | Self::CaptureHeader | Self::HeaderPresent => "Header",
             Self::Json | Self::CaptureJson => "JSON",
             Self::Latency => "Speed",
         }
@@ -40,7 +44,9 @@ impl Kind {
     fn fields(self) -> (&'static str, Option<&'static str>) {
         match self {
             Self::Status => ("200", None),
+            Self::StatusRange => ("200-299", None),
             Self::Header => ("Header name", Some("Expected value")),
+            Self::HeaderPresent => ("Header name", None),
             Self::Json => ("/path/to/field", Some("Expected JSON")),
             Self::Latency => ("1000", None),
             Self::CaptureStatus => ("output_name", None),
@@ -92,6 +98,7 @@ impl Rule {
     pub(super) fn empty(kind: Kind, window: &mut Window, cx: &mut App) -> Self {
         let primary = match kind {
             Kind::Status => "200",
+            Kind::StatusRange => "200-299",
             Kind::Latency => "1000",
             _ => "",
         };
@@ -103,7 +110,11 @@ impl Rule {
             AssertionRule::Status { expected } => {
                 (Kind::Status, expected.to_string(), String::new())
             }
+            AssertionRule::StatusRange { min, max } => {
+                (Kind::StatusRange, format!("{min}-{max}"), String::new())
+            }
             AssertionRule::Header { name, expected } => (Kind::Header, name, expected),
+            AssertionRule::HeaderPresent { name } => (Kind::HeaderPresent, name, String::new()),
             AssertionRule::JsonField { pointer, expected } => {
                 (Kind::Json, pointer, expected.to_string())
             }
@@ -146,9 +157,16 @@ impl Rule {
                     .filter(|code| (100..=999).contains(code))
                     .ok_or("Enter an HTTP status from 100 to 999.")?,
             },
+            Kind::StatusRange => {
+                let (min, max) = status_range(primary)?;
+                AssertionRule::StatusRange { min, max }
+            }
             Kind::Header => AssertionRule::Header {
                 name: header_name(primary)?,
                 expected: secondary,
+            },
+            Kind::HeaderPresent => AssertionRule::HeaderPresent {
+                name: header_name(primary)?,
             },
             Kind::Json => AssertionRule::JsonField {
                 pointer: json_pointer(primary)?,
@@ -221,6 +239,20 @@ impl Rule {
                         .child("ms"),
                 )
                 .into_any_element(),
+            Kind::StatusRange => div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .child(div().text_xs().text_color(muted).child("in"))
+                .child(div().w(px(96.)).child(Input::new(&self.primary).xsmall()))
+                .into_any_element(),
+            Kind::HeaderPresent => div()
+                .flex_1()
+                .min_w_0()
+                .child(Input::new(&self.primary).xsmall())
+                .into_any_element(),
             Kind::Header | Kind::Json => {
                 let mut row = div()
                     .flex_1()
@@ -290,4 +322,31 @@ fn json_pointer(pointer: String) -> Result<String, &'static str> {
         return Err("A JSON pointer starts with /, or is empty for the whole value.");
     }
     Ok(pointer)
+}
+
+fn status_range(input: String) -> Result<(u16, u16), &'static str> {
+    const ERROR: &str = "Enter a range like 200-299.";
+    let (min, max) = input.trim().split_once('-').ok_or(ERROR)?;
+    let parse = |value: &str| value.trim().parse::<u16>().map_err(|_| ERROR);
+    let (min, max) = (parse(min)?, parse(max)?);
+    if min > max || !(100..=999).contains(&min) || !(100..=999).contains(&max) {
+        return Err(ERROR);
+    }
+    Ok((min, max))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::status_range;
+
+    #[test]
+    fn status_range_parses_bounds_and_rejects_bad_input() {
+        assert_eq!(status_range("200-299".into()), Ok((200, 299)));
+        assert_eq!(status_range(" 100 - 599 ".into()), Ok((100, 599)));
+        for input in [
+            "", "200", "200-", "-299", "300-200", "99-200", "200-1000", "a-b",
+        ] {
+            assert!(status_range(input.into()).is_err(), "{input}");
+        }
+    }
 }

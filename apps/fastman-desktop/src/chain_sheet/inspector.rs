@@ -874,6 +874,32 @@ impl ChainSheet {
                     })),
             )
             .child(
+                Button::new("quick-range-check")
+                    .outline()
+                    .xsmall()
+                    .label("+ Range")
+                    .disabled(self.running)
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if let Some(rules) = view.rules_mut(index, false) {
+                            rules.push(Rule::empty(Kind::StatusRange, window, cx));
+                            view.clear_results(cx);
+                        }
+                    })),
+            )
+            .child(
+                Button::new("quick-header-exists-check")
+                    .outline()
+                    .xsmall()
+                    .label("+ Header?")
+                    .disabled(self.running)
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if let Some(rules) = view.rules_mut(index, false) {
+                            rules.push(Rule::empty(Kind::HeaderPresent, window, cx));
+                            view.clear_results(cx);
+                        }
+                    })),
+            )
+            .child(
                 Button::new("quick-speed-check")
                     .outline()
                     .xsmall()

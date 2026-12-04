@@ -60,6 +60,19 @@ pub fn evaluate_assertions(
             AssertionRule::Status { expected } if response.status != *expected => {
                 AssertionError::StatusMismatch
             }
+            AssertionRule::StatusRange { min, max }
+                if response.status < *min || response.status > *max =>
+            {
+                AssertionError::StatusMismatch
+            }
+            AssertionRule::HeaderPresent { name }
+                if !response
+                    .headers
+                    .iter()
+                    .any(|(key, _)| key.eq_ignore_ascii_case(name)) =>
+            {
+                AssertionError::MissingHeader
+            }
             AssertionRule::Header { name, expected } => {
                 let mut values = response
                     .headers
@@ -93,7 +106,10 @@ pub fn evaluate_assertions(
             AssertionRule::Latency { max_ms } if response.elapsed_ms > u128::from(*max_ms) => {
                 AssertionError::LatencyExceeded
             }
-            AssertionRule::Status { .. } | AssertionRule::Latency { .. } => continue,
+            AssertionRule::Status { .. }
+            | AssertionRule::StatusRange { .. }
+            | AssertionRule::HeaderPresent { .. }
+            | AssertionRule::Latency { .. } => continue,
         };
         return Err(AssertionFailure { rule_index, reason });
     }
@@ -149,6 +165,53 @@ mod tests {
                     AssertionRule::Latency { max_ms: 25 },
                 ],
                 &response(),
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn status_range_and_header_presence_are_deterministic() {
+        let fixture = response();
+        assert_eq!(
+            evaluate_assertions(
+                &[
+                    AssertionRule::StatusRange { min: 200, max: 299 },
+                    AssertionRule::HeaderPresent {
+                        name: "X-MoDe".into(),
+                    },
+                ],
+                &fixture,
+            ),
+            Ok(())
+        );
+        for (rule, reason) in [
+            (
+                AssertionRule::StatusRange { min: 300, max: 399 },
+                AssertionError::StatusMismatch,
+            ),
+            (
+                AssertionRule::StatusRange { min: 201, max: 299 },
+                AssertionError::StatusMismatch,
+            ),
+            (
+                AssertionRule::HeaderPresent {
+                    name: "absent".into(),
+                },
+                AssertionError::MissingHeader,
+            ),
+        ] {
+            let failure = evaluate_assertions(&[rule], &fixture).unwrap_err();
+            assert_eq!(failure.rule_index, 0);
+            assert_eq!(failure.reason, reason);
+        }
+
+        let mut boundary = response();
+        boundary.status = 299;
+        assert_eq!(
+            evaluate_assertions(
+                &[AssertionRule::StatusRange { min: 200, max: 299 }],
+                &boundary,
             ),
             Ok(())
         );
