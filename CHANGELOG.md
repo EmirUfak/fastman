@@ -8,7 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- `chain run --fail-on-http-error` treats unexpected HTTP 4xx/5xx as assertion failures in CI.
+- Chain checks now support status ranges, header presence, and JSON Pointer existence, type, numeric comparisons, and string containment, plus response body size limits.
+- Chain steps can continue on failure without publishing captures. Desktop and CLI reports show all failed checks.
+- `chain run --fail-on-http-error` reports unexpected HTTP 4xx/5xx as `http_status_policy` and exits with code 4.
 
 ### Fixed
 - Responses of exactly 2 MiB are no longer reported as truncated.

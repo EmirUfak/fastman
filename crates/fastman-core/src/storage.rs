@@ -1192,6 +1192,7 @@ mod tests {
             }],
             isolate_cookies: true,
             always_run: false,
+            continue_on_failure: false,
             id: "second".into(),
             enabled: false,
             captures: vec![CaptureRule {

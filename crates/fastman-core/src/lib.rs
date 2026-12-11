@@ -25,8 +25,8 @@ pub use chain_runtime::{ChainRunContext, ChainRunError};
 pub use http::{HttpEngine, HttpError, HttpResponse};
 pub use model::{
     ApiRequest, AssertionRule, Auth, CHAIN_SCHEMA_VERSION, CaptureRule, CaptureSource, ChainInput,
-    ChainInputTarget, ChainStep, Collection, Environment, Folder, HttpBody, KeyValue, Project,
-    RequestChain, SecretRef,
+    ChainInputTarget, ChainStep, Collection, Environment, Folder, HttpBody, JsonValueType,
+    KeyValue, NumericComparison, Project, RequestChain, SecretRef,
 };
 pub use secrets::{
     MemorySecretStore, OsSecretStore, ResolvedVariables, SecretChangePlan, SecretStore,

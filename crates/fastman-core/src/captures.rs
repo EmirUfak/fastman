@@ -3,12 +3,12 @@ use serde_json::Value;
 use std::fmt;
 
 pub(crate) const MAX_CAPTURES: usize = 64;
-pub(crate) const MAX_CAPTURE_NAME_BYTES: usize = 128;
+pub const MAX_CAPTURE_NAME_BYTES: usize = 128;
 const MAX_CAPTURE_VALUE_BYTES: usize = 16 * 1024;
 const MAX_CAPTURE_TOTAL_BYTES: usize = 256 * 1024;
 
 /// RFC 6901 pointer syntax: empty selects the root; `~` must escape `0` or `1`.
-pub(crate) fn valid_json_pointer(pointer: &str) -> bool {
+pub fn valid_json_pointer(pointer: &str) -> bool {
     if pointer.is_empty() {
         return true;
     }
@@ -102,6 +102,13 @@ pub fn capture_step_response(
     response: &HttpResponse,
 ) -> Result<Vec<CapturedValue>, CaptureFailure> {
     evaluate_assertions(&step.assertions, response)?;
+    extract_captures(step, response)
+}
+
+pub(crate) fn extract_captures(
+    step: &ChainStep,
+    response: &HttpResponse,
+) -> Result<Vec<CapturedValue>, CaptureFailure> {
     if step.captures.len() > MAX_CAPTURES {
         return Err(CaptureFailure::TooManyRules);
     }

@@ -1,4 +1,4 @@
-use fastman_core::{AssertionRule, CaptureRule, CaptureSource};
+use fastman_core::{AssertionRule, CaptureRule, CaptureSource, NumericComparison};
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::input::{Input, InputState};
@@ -11,6 +11,11 @@ pub(super) enum Kind {
     Header,
     HeaderPresent,
     Json,
+    JsonExists,
+    JsonType,
+    JsonNumber,
+    JsonContains,
+    BodySize,
     Latency,
     CaptureStatus,
     CaptureHeader,
@@ -28,6 +33,11 @@ impl Kind {
             Self::Header | Self::CaptureHeader => "Response header",
             Self::HeaderPresent => "Header exists",
             Self::Json | Self::CaptureJson => "JSON field",
+            Self::JsonExists => "JSON field exists",
+            Self::JsonType => "JSON field type",
+            Self::JsonNumber => "JSON number comparison",
+            Self::JsonContains => "JSON string contains",
+            Self::BodySize => "Response body size",
             Self::Latency => "Response time",
         }
     }
@@ -37,6 +47,11 @@ impl Kind {
             Self::Status | Self::CaptureStatus | Self::StatusRange => "Status",
             Self::Header | Self::CaptureHeader | Self::HeaderPresent => "Header",
             Self::Json | Self::CaptureJson => "JSON",
+            Self::JsonExists => "Exists",
+            Self::JsonType => "Type",
+            Self::JsonNumber => "Number",
+            Self::JsonContains => "Contains",
+            Self::BodySize => "Size",
             Self::Latency => "Speed",
         }
     }
@@ -48,6 +63,11 @@ impl Kind {
             Self::Header => ("Header name", Some("Expected value")),
             Self::HeaderPresent => ("Header name", None),
             Self::Json => ("/path/to/field", Some("Expected JSON")),
+            Self::JsonExists => ("/path/to/field", None),
+            Self::JsonType => ("/path/to/field", Some("JSON type")),
+            Self::JsonNumber => ("/path/to/field", Some(">= 10")),
+            Self::JsonContains => ("/path/to/field", Some("Substring")),
+            Self::BodySize => ("1024 bytes", None),
             Self::Latency => ("1000", None),
             Self::CaptureStatus => ("output_name", None),
             Self::CaptureHeader => ("output_name", Some("Header-Name")),
@@ -118,6 +138,33 @@ impl Rule {
             AssertionRule::JsonField { pointer, expected } => {
                 (Kind::Json, pointer, expected.to_string())
             }
+            AssertionRule::JsonFieldExists { pointer } => {
+                (Kind::JsonExists, pointer, String::new())
+            }
+            AssertionRule::JsonFieldType { pointer, expected } => (
+                Kind::JsonType,
+                pointer,
+                serde_json::to_value(expected)
+                    .unwrap()
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+            ),
+            AssertionRule::JsonNumber {
+                pointer,
+                comparison,
+                expected,
+            } => (
+                Kind::JsonNumber,
+                pointer,
+                format!("{} {expected}", comparison.symbol()),
+            ),
+            AssertionRule::JsonStringContains { pointer, substring } => {
+                (Kind::JsonContains, pointer, substring)
+            }
+            AssertionRule::BodySize { max_bytes } => {
+                (Kind::BodySize, max_bytes.to_string(), String::new())
+            }
             AssertionRule::Latency { max_ms } => (Kind::Latency, max_ms.to_string(), String::new()),
         };
         Self::new(kind, primary, secondary, window, cx)
@@ -173,6 +220,34 @@ impl Rule {
                 expected: serde_json::from_str(&secondary)
                     .map_err(|_| "Enter a JSON value, with quotes for text.")?,
             },
+            Kind::JsonExists => AssertionRule::JsonFieldExists {
+                pointer: json_pointer(primary)?,
+            },
+            Kind::JsonType => AssertionRule::JsonFieldType {
+                pointer: json_pointer(primary)?,
+                expected: serde_json::from_value(serde_json::Value::String(
+                    secondary.trim().to_owned(),
+                ))
+                .map_err(|_| "Enter null, boolean, number, string, array, or object.")?,
+            },
+            Kind::JsonNumber => {
+                let (comparison, expected) = numeric_comparison(&secondary)?;
+                AssertionRule::JsonNumber {
+                    pointer: json_pointer(primary)?,
+                    comparison,
+                    expected,
+                }
+            }
+            Kind::JsonContains => AssertionRule::JsonStringContains {
+                pointer: json_pointer(primary)?,
+                substring: secondary,
+            },
+            Kind::BodySize => AssertionRule::BodySize {
+                max_bytes: primary
+                    .trim()
+                    .parse()
+                    .map_err(|_| "Enter a whole number of bytes.")?,
+            },
             Kind::Latency => AssertionRule::Latency {
                 max_ms: primary
                     .trim()
@@ -189,7 +264,10 @@ impl Rule {
 
     pub(super) fn capture(&self, cx: &App) -> Result<CaptureRule, &'static str> {
         let name = self.output_name(cx);
-        if name.is_empty() || name.len() > 128 || name.contains(['{', '}']) {
+        if name.is_empty()
+            || name.len() > fastman_core::captures::MAX_CAPTURE_NAME_BYTES
+            || name.contains(['{', '}'])
+        {
             return Err("Enter an output name up to 128 bytes, without braces.");
         }
         let (_, secondary) = self.values(cx);
@@ -223,7 +301,7 @@ impl Rule {
                 .child(div().text_xs().text_color(muted).child("=="))
                 .child(div().w(px(76.)).child(Input::new(&self.primary).xsmall()))
                 .into_any_element(),
-            Kind::Latency => div()
+            Kind::Latency | Kind::BodySize => div()
                 .flex_1()
                 .min_w_0()
                 .flex()
@@ -236,7 +314,11 @@ impl Rule {
                         .font_family(cx.theme().mono_font_family.clone())
                         .text_xs()
                         .text_color(muted)
-                        .child("ms"),
+                        .child(if matches!(self.kind, Kind::BodySize) {
+                            "bytes"
+                        } else {
+                            "ms"
+                        }),
                 )
                 .into_any_element(),
             Kind::StatusRange => div()
@@ -248,12 +330,12 @@ impl Rule {
                 .child(div().text_xs().text_color(muted).child("in"))
                 .child(div().w(px(96.)).child(Input::new(&self.primary).xsmall()))
                 .into_any_element(),
-            Kind::HeaderPresent => div()
+            Kind::HeaderPresent | Kind::JsonExists => div()
                 .flex_1()
                 .min_w_0()
                 .child(Input::new(&self.primary).xsmall())
                 .into_any_element(),
-            Kind::Header | Kind::Json => {
+            Kind::Header | Kind::Json | Kind::JsonType | Kind::JsonNumber | Kind::JsonContains => {
                 let mut row = div()
                     .flex_1()
                     .min_w_0()
@@ -268,7 +350,11 @@ impl Rule {
                     );
                 if let Some(secondary) = &self.secondary {
                     row = row
-                        .child(div().text_xs().text_color(muted).child("="))
+                        .child(div().text_xs().text_color(muted).child(match self.kind {
+                            Kind::JsonNumber => "",
+                            Kind::JsonContains => "contains",
+                            _ => "=",
+                        }))
                         .child(
                             div()
                                 .flex_1()
@@ -318,10 +404,29 @@ fn header_name(name: String) -> Result<String, &'static str> {
 }
 
 fn json_pointer(pointer: String) -> Result<String, &'static str> {
-    if !pointer.is_empty() && !pointer.starts_with('/') {
-        return Err("A JSON pointer starts with /, or is empty for the whole value.");
+    if !fastman_core::captures::valid_json_pointer(&pointer) {
+        return Err(
+            "Enter a valid RFC 6901 JSON pointer starting with / (escape ~ as ~0 and / as ~1), or leave empty for the root value.",
+        );
     }
     Ok(pointer)
+}
+
+fn numeric_comparison(
+    input: &str,
+) -> Result<(NumericComparison, serde_json::Number), &'static str> {
+    const ERROR: &str = "Enter <, <=, >, or >= followed by a JSON number, e.g. >= 10.";
+    let input = input.trim();
+    let (operator, number) = input.split_at(
+        input
+            .find(|ch| ch != '<' && ch != '>' && ch != '=')
+            .ok_or(ERROR)?,
+    );
+    let comparison = NumericComparison::ALL
+        .into_iter()
+        .find(|op| op.symbol() == operator)
+        .ok_or(ERROR)?;
+    Ok((comparison, number.trim().parse().map_err(|_| ERROR)?))
 }
 
 fn status_range(input: String) -> Result<(u16, u16), &'static str> {
@@ -337,7 +442,18 @@ fn status_range(input: String) -> Result<(u16, u16), &'static str> {
 
 #[cfg(test)]
 mod tests {
-    use super::status_range;
+    use super::{NumericComparison, numeric_comparison, status_range};
+
+    #[test]
+    fn parses_numeric_operator_and_rejects_non_numbers() {
+        assert_eq!(
+            numeric_comparison(" >= -3.5 "),
+            Ok((NumericComparison::GreaterOrEqual, "-3.5".parse().unwrap()))
+        );
+        for input in ["", "== 3", ">=", "> \"3\"", "> NaN"] {
+            assert!(numeric_comparison(input).is_err(), "{input}");
+        }
+    }
 
     #[test]
     fn status_range_parses_bounds_and_rejects_bad_input() {

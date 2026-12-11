@@ -1,6 +1,6 @@
 use fastman_core::{
-    ApiRequest, AssertionRule, CaptureRule, CaptureSource, ChainStep, Environment, KeyValue,
-    ProjectStore, RequestChain, SecretRef,
+    ApiRequest, AssertionRule, CaptureRule, CaptureSource, ChainInput, ChainInputTarget, ChainStep,
+    Environment, KeyValue, ProjectStore, RequestChain, SecretRef,
 };
 use std::{
     fs,
@@ -45,11 +45,46 @@ fn chain_exit_codes_environment_and_redacted_summaries() {
     asserting
         .steps
         .extend([assertion_step, ChainStep::new(&step.request_id)]);
+    let mut continuing = RequestChain::new("Continue after assertion failure");
+    let mut producer = asserting.steps[0].clone();
+    producer.continue_on_failure = true;
+    producer.assertions.push(AssertionRule::Header {
+        name: "set-cookie".into(),
+        expected: "expected-assertion-canary".into(),
+    });
+    producer.captures.push(CaptureRule {
+        name: "token".into(),
+        source: CaptureSource::Header {
+            name: "set-cookie".into(),
+        },
+        required: true,
+        sensitive: true,
+    });
+    let mut dependent = ChainStep::new(&step.request_id);
+    dependent.continue_on_failure = true;
+    dependent.inputs.push(ChainInput {
+        source_step_id: producer.id.clone(),
+        capture_name: "token".into(),
+        target: ChainInputTarget::BearerToken,
+    });
+    let implicit = ApiRequest::new("GET", "Legacy capture", format!("{origin}/{{{{token}}}}"));
+    let mut implicit_step = ChainStep::new(&implicit.id);
+    implicit_step.continue_on_failure = true;
+    project.collections[0].requests.push(implicit);
+    project
+        .variables
+        .insert("token".into(), "stale-fallback".into());
+    continuing.steps.extend([
+        producer,
+        dependent,
+        implicit_step,
+        ChainStep::new(&step.request_id),
+    ]);
     let mut expected_error = RequestChain::new("Expected HTTP error");
     let mut expected_step = step.clone();
     expected_step
         .assertions
-        .push(AssertionRule::Status { expected: 404 });
+        .push(AssertionRule::StatusRange { min: 400, max: 499 });
     expected_error.steps.push(expected_step);
     let mut cleanup_chain = RequestChain::new("Always run cleanup");
     let mut cleanup = ChainStep::new(&step.request_id);
@@ -71,6 +106,7 @@ fn chain_exit_codes_environment_and_redacted_summaries() {
     project.chains.extend([
         passing.clone(),
         asserting.clone(),
+        continuing.clone(),
         expected_error.clone(),
         cleanup_chain.clone(),
         capturing.clone(),
@@ -85,6 +121,8 @@ fn chain_exit_codes_environment_and_redacted_summaries() {
             Some("200 OK"),
             Some("500 Internal Server Error"),
             Some("404 Not Found"),
+            Some("200 OK"),
+            Some("200 OK"),
             Some("200 OK"),
             Some("200 OK"),
             None,
@@ -144,6 +182,8 @@ fn chain_exit_codes_environment_and_redacted_summaries() {
             .unwrap();
         assert!(!String::from_utf8_lossy(&output.stdout).contains(secret));
         assert!(!String::from_utf8_lossy(&output.stderr).contains(secret));
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("expected-assertion-canary"));
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("expected-assertion-canary"));
         output
     };
     let strict = "--fail-on-http-error";
@@ -158,7 +198,7 @@ fn chain_exit_codes_environment_and_redacted_summaries() {
     let report: serde_json::Value = serde_json::from_slice(&failed.stdout).unwrap();
     assert_eq!(report["exit_code"], 4);
     assert_eq!(report["steps"][0]["state"], "failed");
-    assert_eq!(report["steps"][0]["failure"], "assertion");
+    assert_eq!(report["steps"][0]["failure"], "http_status_policy");
     assert_eq!(report["steps"][0]["response"]["status"], 500);
     assert_eq!(report["steps"][1]["state"], "skipped");
     assert_eq!(report["steps"][2]["state"], "passed");
@@ -175,6 +215,21 @@ fn chain_exit_codes_environment_and_redacted_summaries() {
     assert_eq!(report["steps"][0]["failure"], "assertion");
     assert_eq!(report["steps"][1]["state"], "skipped");
     assert_eq!(run(&capturing.id, "staging", &[]).status.code(), Some(5));
+    let failed = run(&continuing.id, "staging", &["--json"]);
+    assert_eq!(failed.status.code(), Some(4));
+    let report: serde_json::Value = serde_json::from_slice(&failed.stdout).unwrap();
+    assert_eq!(
+        report["steps"][0]["assertion_failures"],
+        serde_json::json!([
+            {"rule_index": 0, "reason": "status_mismatch"},
+            {"rule_index": 1, "reason": "header_mismatch"},
+        ])
+    );
+    assert_eq!(report["steps"][1]["failure"], "missing_dependency");
+    assert_eq!(report["steps"][1]["response"], serde_json::Value::Null);
+    assert_eq!(report["steps"][2]["failure"], "missing_dependency");
+    assert_eq!(report["steps"][2]["response"], serde_json::Value::Null);
+    assert_eq!(report["steps"][3]["state"], "passed");
     assert_eq!(run(&passing.id, "staging", &[]).status.code(), Some(3));
     assert_eq!(run(&passing.id, "missing", &[]).status.code(), Some(2));
     server.join().unwrap();

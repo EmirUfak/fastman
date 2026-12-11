@@ -176,6 +176,7 @@ impl ChainSheet {
             .iter()
             .find(|choice| choice.id == draft.step.request_id);
         let always_run = draft.step.always_run;
+        let continue_on_failure = draft.step.continue_on_failure;
         let isolated = draft.step.isolate_cookies;
         let enabled = draft.step.enabled;
         let warning = cx.theme().warning;
@@ -243,6 +244,25 @@ impl ChainSheet {
                     el.on_click(cx.listener(move |view, _, _, cx| {
                         if let Some(step) = view.steps.get_mut(index) {
                             step.step.always_run = !always_run;
+                            view.clear_results(cx);
+                        }
+                    }))
+                }),
+            )
+            .child(
+                toggle_chip(
+                    "continue-on-failure",
+                    "Continue on failure",
+                    continue_on_failure,
+                    warning,
+                    self.running,
+                    "Allow later steps to run if this step fails",
+                    cx,
+                )
+                .when(!self.running, |el| {
+                    el.on_click(cx.listener(move |view, _, _, cx| {
+                        if let Some(step) = view.steps.get_mut(index) {
+                            step.step.continue_on_failure = !continue_on_failure;
                             view.clear_results(cx);
                         }
                     }))
@@ -826,6 +846,7 @@ impl ChainSheet {
 
         let quick_actions = div()
             .flex()
+            .flex_wrap()
             .items_center()
             .gap_1()
             .children([200u16, 201, 204, 404].map(|code| {
@@ -847,18 +868,28 @@ impl ChainSheet {
                     }))
             }))
             .child(div().w(px(1.)).h(px(12.)).mx_0p5().bg(border))
-            .child(
-                Button::new("quick-json-check")
-                    .outline()
-                    .xsmall()
-                    .label("+ JSON")
-                    .disabled(self.running)
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        if let Some(rules) = view.rules_mut(index, false) {
-                            rules.push(Rule::empty(Kind::Json, window, cx));
-                            view.clear_results(cx);
-                        }
-                    })),
+            .children(
+                [
+                    ("quick-json-check", "+ JSON", Kind::Json),
+                    ("quick-json-exists", "+ JSON exists", Kind::JsonExists),
+                    ("quick-json-type", "+ JSON type", Kind::JsonType),
+                    ("quick-json-number", "+ Number", Kind::JsonNumber),
+                    ("quick-json-contains", "+ Contains", Kind::JsonContains),
+                    ("quick-body-size", "+ Size", Kind::BodySize),
+                ]
+                .map(|(id, label, kind)| {
+                    Button::new(id)
+                        .outline()
+                        .xsmall()
+                        .label(label)
+                        .disabled(self.running)
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            if let Some(rules) = view.rules_mut(index, false) {
+                                rules.push(Rule::empty(kind, window, cx));
+                                view.clear_results(cx);
+                            }
+                        }))
+                }),
             )
             .child(
                 Button::new("quick-header-check")
@@ -1159,9 +1190,16 @@ impl ChainSheet {
 
     fn render_failure_banner(&self, index: usize, cx: &App) -> Option<AnyElement> {
         let report = self.reports.get(index)?;
-        let msg = if let ChainStepOutcome::CheckFailed(error) = &report.outcome {
+        let msg = if !report.assertion_failures.is_empty() {
+            report
+                .assertion_failures
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+        } else if let ChainStepOutcome::CheckFailed(error) = &report.outcome {
             error.to_string()
-        } else if report.failure == Some(fastman_core::ChainFailure::Capture) {
+        } else if report.failure == Some(fastman_core::ChainFailure::MissingDependency) {
             "An earlier value needed by this step wasn't available.".to_owned()
         } else {
             let failure = report.failure?;

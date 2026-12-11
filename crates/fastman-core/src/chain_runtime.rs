@@ -1,4 +1,4 @@
-use crate::captures::{CaptureFailure, CapturedValue, MAX_CAPTURES, capture_step_response};
+use crate::captures::{CaptureFailure, CapturedValue, MAX_CAPTURES, extract_captures};
 use crate::{ChainStep, HttpResponse, Project, ResolvedVariables, SecretStore};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -123,7 +123,16 @@ impl ChainRunContext {
         step: &ChainStep,
         response: &HttpResponse,
     ) -> Result<(), ChainRunError> {
-        let staged = capture_step_response(step, response)?;
+        crate::evaluate_assertions(&step.assertions, response).map_err(CaptureFailure::from)?;
+        self.commit_step_captures(step, response)
+    }
+
+    pub(crate) fn commit_step_captures(
+        &mut self,
+        step: &ChainStep,
+        response: &HttpResponse,
+    ) -> Result<(), ChainRunError> {
+        let staged = extract_captures(step, response)?;
         let linked: BTreeSet<_> = step
             .captures
             .iter()
@@ -195,6 +204,7 @@ mod tests {
             inputs: vec![],
             isolate_cookies: false,
             always_run: false,
+            continue_on_failure: false,
             captures: names
                 .into_iter()
                 .map(|name| CaptureRule {

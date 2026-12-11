@@ -375,6 +375,9 @@ pub struct ChainStep {
     /// Run this step even if an earlier step failed (e.g., cleanup/delete), unless cancelled or timed out.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub always_run: bool,
+    /// Let independent later steps run after this step fails.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub continue_on_failure: bool,
 }
 
 impl ChainStep {
@@ -388,6 +391,7 @@ impl ChainStep {
             inputs: Vec::new(),
             isolate_cookies: false,
             always_run: false,
+            continue_on_failure: false,
         }
     }
 }
@@ -464,10 +468,69 @@ pub enum AssertionRule {
         pointer: String,
         expected: serde_json::Value,
     },
+    /// An existing JSON value, including null, satisfies this rule.
+    JsonFieldExists {
+        pointer: String,
+    },
+    JsonFieldType {
+        pointer: String,
+        expected: JsonValueType,
+    },
+    JsonNumber {
+        pointer: String,
+        comparison: NumericComparison,
+        expected: serde_json::Number,
+    },
+    JsonStringContains {
+        pointer: String,
+        substring: String,
+    },
+    /// Inclusive bound on complete response body size in bytes.
+    BodySize {
+        max_bytes: u64,
+    },
     /// Inclusive bound on total elapsed time.
     Latency {
         max_ms: u64,
     },
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum JsonValueType {
+    Null,
+    Boolean,
+    Number,
+    String,
+    Array,
+    Object,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum NumericComparison {
+    Less,
+    LessOrEqual,
+    Greater,
+    GreaterOrEqual,
+}
+
+impl NumericComparison {
+    pub const ALL: [Self; 4] = [
+        Self::Less,
+        Self::LessOrEqual,
+        Self::Greater,
+        Self::GreaterOrEqual,
+    ];
+
+    pub fn symbol(self) -> &'static str {
+        match self {
+            Self::Less => "<",
+            Self::LessOrEqual => "<=",
+            Self::Greater => ">",
+            Self::GreaterOrEqual => ">=",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

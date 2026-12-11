@@ -1,5 +1,6 @@
+use crate::assertions::assertion_failures;
 use crate::captures::{MAX_CAPTURE_NAME_BYTES, MAX_CAPTURES, valid_json_pointer};
-use crate::security::is_valid_http_method;
+use crate::security::{is_valid_header_name, is_valid_http_method};
 use crate::template::inspect_request;
 use crate::{AssertionRule, Auth, CaptureSource, ChainInputTarget, ChainStep, RequestChain};
 use crate::{
@@ -75,14 +76,19 @@ fn input_sources(chain: &RequestChain) -> Result<BTreeSet<(String, String)>, Cha
         }
         for rule in &step.assertions {
             let invalid_rule = match rule {
-                AssertionRule::JsonField { pointer, .. } => !valid_json_pointer(pointer),
+                AssertionRule::JsonField { pointer, .. }
+                | AssertionRule::JsonFieldExists { pointer }
+                | AssertionRule::JsonFieldType { pointer, .. }
+                | AssertionRule::JsonNumber { pointer, .. }
+                | AssertionRule::JsonStringContains { pointer, .. } => !valid_json_pointer(pointer),
                 AssertionRule::StatusRange { min, max } => {
                     min > max || !(100..=999).contains(min) || !(100..=999).contains(max)
                 }
                 AssertionRule::Header { name, .. } | AssertionRule::HeaderPresent { name } => {
-                    name.trim().is_empty()
+                    !is_valid_header_name(name)
                 }
-                AssertionRule::Status { .. } | AssertionRule::Latency { .. } => false,
+                AssertionRule::Status { expected } => !(100..=999).contains(expected),
+                AssertionRule::BodySize { .. } | AssertionRule::Latency { .. } => false,
             };
             if invalid_rule {
                 return Err(invalid("invalid assertion rule"));
@@ -195,6 +201,8 @@ pub struct ChainRunOptions<'a> {
 pub enum ChainFailure {
     Transport,
     Assertion,
+    HttpStatusPolicy,
+    MissingDependency,
     Capture,
     Policy,
     RequestTimeout,
@@ -219,6 +227,8 @@ pub struct ChainStepReport {
     pub response: Option<ChainResponsePreview>,
     /// Indices into the step's configured capture rules. No values are retained.
     pub captures: Vec<usize>,
+    /// Failed checks in definition order, without expected or actual values.
+    pub assertion_failures: Vec<crate::AssertionFailure>,
 }
 
 /// Execute a project chain in definition order. Outcomes align with step indices.
@@ -412,6 +422,7 @@ pub async fn run_chain_observed(
 
     let mut stopped = false;
     let mut aborted = false;
+    let mut unavailable_captures = BTreeSet::new();
     let mut outcomes = Vec::with_capacity(plan.len());
     for (step, request, origin) in plan {
         let started = Instant::now();
@@ -419,6 +430,7 @@ pub async fn run_chain_observed(
         let mut preview = None;
         let mut captures = Vec::new();
         let mut received = None;
+        let mut checks = Vec::new();
         let outcome = match origin {
             None => ChainStepOutcome::Disabled,
             Some(_) if aborted || (stopped && !step.always_run) => ChainStepOutcome::Skipped,
@@ -427,7 +439,15 @@ pub async fn run_chain_observed(
                     if Instant::now() >= deadline {
                         return Err(ChainFailure::RunTimeout);
                     }
-                    send_step(&engine, &context, request, &step, &origin).await
+                    send_step(
+                        &engine,
+                        &context,
+                        request,
+                        &step,
+                        &origin,
+                        &unavailable_captures,
+                    )
+                    .await
                 };
                 let result = tokio::select! {
                     biased;
@@ -443,16 +463,24 @@ pub async fn run_chain_observed(
                             truncated: response.truncated,
                         });
                         let status = response.status;
-                        let checked = if options.fail_on_http_error
+                        checks.extend(assertion_failures(&step.assertions, &response));
+                        let checked = if let Some(first) = checks.first() {
+                            Err(ChainRunError::Capture(CaptureFailure::Assertion(
+                                first.clone(),
+                            )))
+                        } else if options.fail_on_http_error
                             && (400..600).contains(&status)
-                            && !step
-                                .assertions
-                                .iter()
-                                .any(|rule| matches!(rule, AssertionRule::Status { .. }))
+                            && !step.assertions.iter().any(|rule| {
+                                matches!(
+                                    rule,
+                                    AssertionRule::Status { .. }
+                                        | AssertionRule::StatusRange { .. }
+                                )
+                            })
                         {
                             Err(ChainRunError::UnexpectedHttpStatus(status))
                         } else {
-                            context.apply_step_response(&step, &response)
+                            context.commit_step_captures(&step, &response)
                         };
                         received = Some(response);
                         match checked {
@@ -481,8 +509,10 @@ pub async fn run_chain_observed(
                             }
                             Err(error) => {
                                 failure = Some(match &error {
-                                    ChainRunError::UnexpectedHttpStatus(_)
-                                    | ChainRunError::Capture(CaptureFailure::Assertion(_)) => {
+                                    ChainRunError::UnexpectedHttpStatus(_) => {
+                                        ChainFailure::HttpStatusPolicy
+                                    }
+                                    ChainRunError::Capture(CaptureFailure::Assertion(_)) => {
                                         ChainFailure::Assertion
                                     }
                                     _ => ChainFailure::Capture,
@@ -504,7 +534,19 @@ pub async fn run_chain_observed(
         ) {
             aborted = true;
         }
-        stopped |= failure.is_some();
+        if step.continue_on_failure && failure.is_some() {
+            unavailable_captures.extend(step.captures.iter().filter_map(|rule| {
+                (!matches!(rule.source, CaptureSource::LinkedJsonField { .. }))
+                    .then_some(rule.name.clone())
+            }));
+        }
+        for &index in &captures {
+            let rule = &chain.steps[outcomes.len()].captures[index];
+            if !matches!(rule.source, CaptureSource::LinkedJsonField { .. }) {
+                unavailable_captures.remove(&rule.name);
+            }
+        }
+        stopped |= failure.is_some() && !step.continue_on_failure;
         let report = ChainStepReport {
             elapsed: if matches!(
                 outcome,
@@ -518,6 +560,7 @@ pub async fn run_chain_observed(
             failure,
             response: preview,
             captures,
+            assertion_failures: checks,
         };
         progress(&report, received.as_ref());
         outcomes.push(report);
@@ -531,8 +574,12 @@ async fn send_step(
     mut request: crate::ApiRequest,
     step: &ChainStep,
     origin: &str,
+    unavailable_captures: &BTreeSet<String>,
 ) -> Result<crate::HttpResponse, ChainFailure> {
     let mut resolved = context.resolved_variables();
+    for name in unavailable_captures {
+        resolved.values.remove(name);
+    }
     let mut next_key = 0;
     for input in &step.inputs {
         let key = match &input.target {
@@ -551,7 +598,15 @@ async fn send_step(
         };
         context
             .bind_capture(&mut resolved, input, key)
-            .ok_or(ChainFailure::Capture)?;
+            .ok_or(ChainFailure::MissingDependency)?;
+    }
+    if !unavailable_captures.is_empty()
+        && inspect_request(&request, &resolved.values)
+            .missing_variables
+            .iter()
+            .any(|name| unavailable_captures.contains(name))
+    {
+        return Err(ChainFailure::MissingDependency);
     }
     let url = engine
         .resolve_url(&request, &resolved.values, &resolved.unresolved_secrets)
@@ -599,6 +654,7 @@ mod tests {
                 inputs: vec![],
                 isolate_cookies: false,
                 always_run: false,
+                continue_on_failure: false,
                 captures: vec![],
             })
             .collect();
@@ -809,6 +865,7 @@ mod tests {
             inputs: Vec::new(),
             isolate_cookies: false,
             always_run: false,
+            continue_on_failure: false,
             captures: Vec::new(),
         };
         let mut first = step(0, &login);

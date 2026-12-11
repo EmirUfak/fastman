@@ -89,8 +89,8 @@ pub(super) async fn run(mut args: impl Iterator<Item = String>) -> Result<i32> {
                 | ChainFailure::RequestTimeout
                 | ChainFailure::RunTimeout
                 | ChainFailure::Cancelled => 3,
-                ChainFailure::Assertion => 4,
-                ChainFailure::Capture => 5,
+                ChainFailure::Assertion | ChainFailure::HttpStatusPolicy => 4,
+                ChainFailure::Capture | ChainFailure::MissingDependency => 5,
             };
         }
         let detail = match &report.outcome {
@@ -101,6 +101,7 @@ pub(super) async fn run(mut args: impl Iterator<Item = String>) -> Result<i32> {
             steps.push(json!({
                 "index": index, "state": state, "failure": report.failure,
                 "elapsed_ms": report.elapsed.as_millis(), "response": report.response, "detail": detail,
+                "assertion_failures": report.assertion_failures,
             }));
         } else {
             print!(
@@ -121,6 +122,9 @@ pub(super) async fn run(mut args: impl Iterator<Item = String>) -> Result<i32> {
                 print!(" · {detail}");
             }
             println!();
+            for failure in report.assertion_failures.iter().skip(1) {
+                println!("  {failure}");
+            }
         }
     }
     if json_output {

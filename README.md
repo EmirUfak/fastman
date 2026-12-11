@@ -83,6 +83,10 @@ cargo run -p fastman-cli -- chain run --project <project-uuid> --chain <chain-uu
 
 For CI, `--fail-on-http-error` makes HTTP 4xx/5xx fail the step and return exit code `4` unless a status assertion expects that code and the other checks pass. Steps marked `always_run` can still run after a failure.
 
+Chain checks support status equality and ranges, header presence and equality, JSON Pointer equality, existence, type, numeric comparisons and case-sensitive string containment, plus maximum response time (ms) and body size (bytes). A truncated body cannot pass a size check. CLI JSON reports list failed checks by zero-based rule index and reason without including expected or actual values.
+
+Steps stop the chain on failure by default. Enable **Continue on failure** on a step to attempt later steps after it fails. The run still fails, and steps that need an unpublished capture fail before sending a request.
+
 Importing a collection creates a new project and never runs any requests or scripts. If the collection contains secrets, you must pass either `--strip-secrets` or `--allow-plaintext-secrets`. Terminal control characters in output are escaped unless you pass `send --raw`.
 
 ### Where data is stored
