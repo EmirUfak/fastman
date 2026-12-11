@@ -129,15 +129,7 @@ pub(crate) fn assertion_failures<'a>(
                                 AssertionRule::JsonField { expected, .. } => actual == expected,
                                 AssertionRule::JsonFieldExists { .. } => true,
                                 AssertionRule::JsonFieldType { expected, .. } => {
-                                    let actual_type = match actual {
-                                        Value::Null => JsonValueType::Null,
-                                        Value::Bool(_) => JsonValueType::Boolean,
-                                        Value::Number(_) => JsonValueType::Number,
-                                        Value::String(_) => JsonValueType::String,
-                                        Value::Array(_) => JsonValueType::Array,
-                                        Value::Object(_) => JsonValueType::Object,
-                                    };
-                                    actual_type == *expected
+                                    JsonValueType::from(actual) == *expected
                                 }
                                 AssertionRule::JsonNumber {
                                     comparison,

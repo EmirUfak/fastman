@@ -7,7 +7,7 @@ use crate::theme::{dot_indicator, svg_icon};
 use fastman_core::{
     CHAIN_SCHEMA_VERSION, CaptureRule, CaptureSource, ChainInput, ChainInputTarget,
     ChainRunOptions, ChainStep, ChainStepOutcome, ChainStepReport, Folder, Project, RequestChain,
-    chain_runner::{MAX_CHAIN_STEPS, run_chain_observed},
+    chain_runner::{MAX_CHAIN_STEPS, run_chain_controlled},
     validate_chain_inputs,
 };
 use gpui_kit::base::Disableable as _;
@@ -23,7 +23,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use rules::{Rule, input};
 use std::{collections::BTreeMap, time::Duration};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 #[derive(Clone)]
 pub(super) struct RequestChoice {
@@ -176,6 +176,28 @@ impl InputDraft {
     }
 }
 
+#[derive(Clone, Copy)]
+enum StepActivity {
+    Paused(usize),
+    Running(usize),
+}
+
+enum RunUpdate {
+    Activity(StepActivity),
+    Finished(ChainStepReport, Vec<String>, Option<String>),
+}
+
+const RESPONSE_PREVIEW_BYTES: usize = 4096;
+
+fn response_excerpt(body: &str) -> String {
+    let end = body.floor_char_boundary(RESPONSE_PREVIEW_BYTES.min(body.len()));
+    let mut text = body[..end].to_owned();
+    if end < body.len() {
+        text.push_str("\n[Preview truncated]");
+    }
+    text
+}
+
 pub(super) struct ChainSheet {
     workspace: WeakEntity<WorkspaceView>,
     project_id: String,
@@ -198,6 +220,14 @@ pub(super) struct ChainSheet {
     pub(super) response_fields: BTreeMap<StepRequestKey, Vec<String>>,
     pub(super) run_definition: Option<RequestChain>,
     cancel: Option<oneshot::Sender<()>>,
+    pause: Option<watch::Sender<bool>>,
+    activity: Option<StepActivity>,
+    keep_previews: bool,
+    previews: BTreeMap<usize, String>,
+    revealed_preview: Option<usize>,
+    validated_definition: Option<RequestChain>,
+    confirm_run: Option<RequestChain>,
+    run_settings: Option<(Option<String>, String, Vec<String>)>,
     pub(super) running: bool,
     error: Option<String>,
     _request_subscription: Subscription,
@@ -326,6 +356,14 @@ impl ChainSheet {
             response_fields: BTreeMap::new(),
             run_definition: None,
             cancel: None,
+            pause: None,
+            activity: None,
+            keep_previews: false,
+            previews: BTreeMap::new(),
+            revealed_preview: None,
+            validated_definition: None,
+            confirm_run: None,
+            run_settings: None,
             running: false,
             error: None,
             _request_subscription: request_subscription,
@@ -473,6 +511,97 @@ impl ChainSheet {
         cx.notify();
     }
 
+    fn duplicate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let result = (|| {
+            let draft = self.build(cx)?;
+            let duplicate = RequestChain {
+                steps: draft.steps,
+                ..RequestChain::new(format!("{} copy", draft.name))
+            };
+            self.workspace
+                .update(cx, |view, cx| {
+                    view.save_chain_definition(
+                        &self.project_id,
+                        &duplicate.id,
+                        Some(duplicate.clone()),
+                        window,
+                        cx,
+                    )
+                })
+                .map_err(|_| "Workspace closed.".to_owned())?
+                .map_err(|error| error.to_string())?;
+            Ok(duplicate)
+        })();
+        match result {
+            Ok(chain) => {
+                self.chain_id.clone_from(&chain.id);
+                self.name.update(cx, |input, cx| {
+                    input.set_value(chain.name.clone(), window, cx)
+                });
+                self.original = chain;
+                self.saved = true;
+                self.confirming_delete = false;
+                self.confirming_discard = false;
+                self.clear_results(cx);
+            }
+            Err(error) => self.error = Some(error),
+        }
+        cx.notify();
+    }
+
+    fn validate(&mut self, cx: &mut Context<Self>) {
+        match self.build(cx).and_then(|chain| {
+            if chain.steps.iter().any(|step| step.enabled) {
+                Ok(chain)
+            } else {
+                Err("Add at least one enabled step.".into())
+            }
+        }) {
+            Ok(chain) => {
+                self.validated_definition = Some(chain);
+                self.error = None;
+            }
+            Err(error) => {
+                self.validated_definition = None;
+                self.error = Some(error);
+            }
+        }
+        cx.notify();
+    }
+
+    fn current_run_settings(&self, cx: &App) -> (Option<String>, String, Vec<String>) {
+        (
+            self.environment
+                .read(cx)
+                .selected_value()
+                .filter(|id| !id.is_empty())
+                .cloned(),
+            self.origin.read(cx).value().trim().to_owned(),
+            self.trusted
+                .read(cx)
+                .value()
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect(),
+        )
+    }
+
+    pub(super) fn pending_step_state(&self, index: usize) -> &'static str {
+        match self.activity {
+            Some(StepActivity::Running(active)) if active == index => "Running",
+            Some(StepActivity::Paused(active)) if active == index => "Paused",
+            _ if self.running
+                && self
+                    .run_definition
+                    .as_ref()
+                    .is_some_and(|chain| index < chain.steps.len()) =>
+            {
+                "Queued"
+            }
+            _ => "Ready",
+        }
+    }
+
     fn run(&mut self, cx: &mut Context<Self>) {
         self.run_prefix(self.steps.len(), cx);
     }
@@ -481,20 +610,13 @@ impl ChainSheet {
         if self.running {
             return;
         }
+        let (env, origin, trusted) = self.current_run_settings(cx);
         let result = (|| {
             let chain = self.build_prefix(count, cx)?;
-            let origin = self.origin.read(cx).value().trim().to_owned();
             if origin.is_empty() {
                 self.show_run_settings = true;
                 return Err("Enter the primary origin to authorize this run.".into());
             }
-            let trusted: Vec<_> = self
-                .trusted
-                .read(cx)
-                .value()
-                .split_whitespace()
-                .map(str::to_owned)
-                .collect();
             let (project, secrets, runtime) = self
                 .workspace
                 .update(cx, |view, cx| {
@@ -502,9 +624,9 @@ impl ChainSheet {
                 })
                 .map_err(|_| "Workspace closed.".to_owned())?
                 .map_err(|error| error.to_string())?;
-            Ok((chain, origin, trusted, project, secrets, runtime))
+            Ok((chain, project, secrets, runtime))
         })();
-        let (chain, origin, trusted, project, secrets, runtime) = match result {
+        let (chain, project, secrets, runtime) = match result {
             Ok(inputs) => inputs,
             Err(error) => {
                 self.error = Some(error);
@@ -512,23 +634,35 @@ impl ChainSheet {
                 return;
             }
         };
-        let env = self
-            .environment
-            .read(cx)
-            .selected_value()
-            .filter(|id| !id.is_empty())
-            .cloned();
+        let mutating = chain.steps.iter().filter(|step| step.enabled).any(|step| {
+            project
+                .find_request(&step.request_id)
+                .is_some_and(|request| {
+                    !["GET", "HEAD", "OPTIONS", "TRACE"]
+                        .iter()
+                        .any(|method| request.method.eq_ignore_ascii_case(method))
+                })
+        });
+        if mutating && self.confirm_run.as_ref() != Some(&chain) {
+            self.confirm_run = Some(chain);
+            cx.notify();
+            return;
+        }
         let chain_id = chain.id.clone();
         let (cancel, cancelled) = oneshot::channel();
-        let (progress, mut updates) = mpsc::unbounded_channel();
-        self.cancel = Some(cancel);
-        self.running = true;
-        self.error = None;
-        self.reports.clear();
+        let (pause, paused) = watch::channel(false);
+        // Each step can emit at most paused, running and finished.
+        let (progress, mut updates) = mpsc::channel(3 * chain.steps.len().max(1));
+        self.clear_results(cx);
         self.response_fields.clear();
+        self.cancel = Some(cancel);
+        self.pause = Some(pause);
+        self.running = true;
+        self.run_settings = Some((env.clone(), origin.clone(), trusted.clone()));
         self.run_definition = Some(chain);
+        let keep_previews = self.keep_previews;
         let worker = runtime.spawn(async move {
-            run_chain_observed(
+            run_chain_controlled(
                 &project,
                 &chain_id,
                 env.as_deref(),
@@ -542,34 +676,69 @@ impl ChainSheet {
                 async {
                     let _ = cancelled.await;
                 },
-                |report, response| {
-                    let fields = response
-                        .filter(|response| !response.truncated)
-                        .and_then(|response| serde_json::from_str(&response.body).ok())
-                        .map_or_else(Vec::new, |value| {
-                            let mut fields = Vec::new();
-                            json_fields(&value, "", &mut fields);
-                            fields
-                        });
-                    let _ = progress.send((report.clone(), fields));
-                },
+                (
+                    |index| {
+                        let mut paused = paused.clone();
+                        let progress = progress.clone();
+                        async move {
+                            if *paused.borrow_and_update() {
+                                let _ = progress
+                                    .try_send(RunUpdate::Activity(StepActivity::Paused(index)));
+                                let _ = paused.wait_for(|paused| !*paused).await;
+                            }
+                            let _ = progress
+                                .try_send(RunUpdate::Activity(StepActivity::Running(index)));
+                        }
+                    },
+                    |report: &ChainStepReport, response: Option<&fastman_core::HttpResponse>| {
+                        let fields = response
+                            .filter(|response| !response.truncated)
+                            .and_then(|response| serde_json::from_str(&response.body).ok())
+                            .map_or_else(Vec::new, |value| {
+                                let mut fields = Vec::new();
+                                json_fields(&value, "", &mut fields);
+                                fields
+                            });
+                        let excerpt = response
+                            .filter(|_| keep_previews)
+                            .map(|response| response_excerpt(&response.body));
+                        let _ =
+                            progress.try_send(RunUpdate::Finished(report.clone(), fields, excerpt));
+                    },
+                ),
             )
             .await
             .map(|_| ())
         });
         cx.spawn(async move |this, cx| {
-            while let Some((report, fields)) = updates.recv().await {
+            while let Some(update) = updates.recv().await {
                 if this
                     .update(cx, |view, cx| {
-                        if let Some(step) = view
-                            .run_definition
-                            .as_ref()
-                            .and_then(|chain| chain.steps.get(view.reports.len()))
+                        for update in std::iter::once(update)
+                            .chain(std::iter::from_fn(|| updates.try_recv().ok()))
                         {
-                            view.response_fields
-                                .insert(StepRequestKey::new(&step.id, &step.request_id), fields);
+                            match update {
+                                RunUpdate::Activity(activity) => view.activity = Some(activity),
+                                RunUpdate::Finished(report, fields, excerpt) => {
+                                    let index = view.reports.len();
+                                    if let Some(step) = view
+                                        .run_definition
+                                        .as_ref()
+                                        .and_then(|chain| chain.steps.get(index))
+                                    {
+                                        view.response_fields.insert(
+                                            StepRequestKey::new(&step.id, &step.request_id),
+                                            fields,
+                                        );
+                                    }
+                                    if let Some(excerpt) = excerpt {
+                                        view.previews.insert(index, excerpt);
+                                    }
+                                    view.activity = None;
+                                    view.reports.push(report);
+                                }
+                            }
                         }
-                        view.reports.push(report);
                         cx.notify();
                     })
                     .is_err()
@@ -581,6 +750,8 @@ impl ChainSheet {
             let _ = this.update(cx, |view, cx| {
                 view.running = false;
                 view.cancel = None;
+                view.pause = None;
+                view.activity = None;
                 view.error = match result {
                     Ok(Ok(())) => None,
                     Ok(Err(error)) => Some(error.to_string()),
@@ -673,6 +844,11 @@ impl ChainSheet {
 
     pub(super) fn clear_results(&mut self, cx: &mut Context<Self>) {
         self.reports.clear();
+        self.previews.clear();
+        self.revealed_preview = None;
+        self.validated_definition = None;
+        self.confirm_run = None;
+        self.run_settings = None;
         self.run_definition = None;
         self.error = None;
         cx.notify();
@@ -685,6 +861,9 @@ impl ChainSheet {
         cx: &mut Context<Self>,
     ) {
         let index = index.filter(|&i| i < self.steps.len());
+        if self.selected != index {
+            self.revealed_preview = None;
+        }
         self.selected = index;
         let request_index = index.and_then(|index| {
             let request_id = &self.steps[index].step.request_id;
@@ -793,6 +972,11 @@ pub(super) enum StepEdit {
 pub(super) fn step_state(report: &ChainStepReport) -> &'static str {
     match report.outcome {
         ChainStepOutcome::Passed { .. } => "Passed",
+        ChainStepOutcome::RequestFailed
+            if report.failure == Some(fastman_core::ChainFailure::Cancelled) =>
+        {
+            "Cancelled"
+        }
         ChainStepOutcome::RequestFailed | ChainStepOutcome::CheckFailed(_) => "Failed",
         ChainStepOutcome::Disabled => "Disabled",
         ChainStepOutcome::Skipped => "Skipped",
@@ -826,7 +1010,15 @@ pub(super) fn target_short_label(target: &ChainInputTarget, var_name: &str) -> S
 
 impl Render for ChainSheet {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let dirty = self.has_changes(cx);
+        let draft = self.build(cx);
+        let dirty = draft.as_ref() != Ok(&self.original);
+        let stale = self.run_definition.as_ref().is_some_and(|chain| {
+            self.build_prefix(chain.steps.len(), cx).as_ref() != Ok(chain)
+                || self
+                    .run_settings
+                    .as_ref()
+                    .is_some_and(|settings| *settings != self.current_run_settings(cx))
+        });
         let border = cx.theme().border;
         let has_trusted = !self.trusted.read(cx).value().trim().is_empty();
         let controls = div()
@@ -944,6 +1136,34 @@ impl Render for ChainSheet {
                             })),
                     )
                     .child(div().w(px(1.)).h(px(18.)).bg(border))
+                    .child(
+                        Button::new("validate-chain").ghost().small().label("Validate")
+                            .disabled(self.running)
+                            .on_click(cx.listener(|view, _, _, cx| view.validate(cx))),
+                    )
+                    .child(
+                        Button::new("duplicate-chain").ghost().small().label("Duplicate")
+                            .disabled(self.running)
+                            .on_click(cx.listener(|view, _, window, cx| view.duplicate(window, cx))),
+                    )
+                    .children(self.pause.as_ref().map(|pause| {
+                        let requested = *pause.borrow();
+                        Button::new("pause-chain").outline().small()
+                            .label(if matches!(self.activity, Some(StepActivity::Paused(_))) {
+                                "Resume"
+                            } else if requested {
+                                "Undo pause"
+                            } else {
+                                "Pause after step"
+                            })
+                            .disabled(self.cancel.is_none())
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                if let Some(pause) = &view.pause {
+                                    pause.send_replace(!requested);
+                                }
+                                cx.notify();
+                            }))
+                    }))
                     .child(if self.running {
                         Button::new("cancel-chain")
                             .outline()
@@ -984,6 +1204,20 @@ impl Render for ChainSheet {
                                 .child("Trusted origins (optional):"),
                         )
                         .child(div().w(px(360.)).child(Input::new(&self.trusted).small()))
+                        .child(
+                            Button::new("keep-response-previews").ghost().small()
+                                .label(if self.keep_previews { "Raw previews on" } else { "Raw previews off" })
+                                .tooltip("Keep up to 4 KiB of each response body in memory for deliberate reveal. May contain secrets.")
+                                .disabled(self.running)
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.keep_previews = !view.keep_previews;
+                                    if !view.keep_previews {
+                                        view.previews.clear();
+                                        view.revealed_preview = None;
+                                    }
+                                    cx.notify();
+                                })),
+                        )
                         .when(self.saved, |el| {
                             el.child(div().flex_1()).child(
                                 div()
@@ -995,6 +1229,27 @@ impl Render for ChainSheet {
                         }),
                 )
             })
+            .when(self.validated_definition.as_ref().is_some_and(|valid| draft.as_ref() == Ok(valid)), |el| {
+                el.child(div().text_xs().text_color(cx.theme().success).child("Chain definition is valid."))
+            })
+            .when(self.confirm_run.is_some(), |el| {
+                el.child(div().flex().items_center().gap_2()
+                    .child(div().text_xs().text_color(cx.theme().warning)
+                        .child("This run includes requests that may change server data."))
+                    .child(Button::new("confirm-chain-run").small().outline().label("Confirm run")
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            if let Some(chain) = &view.confirm_run {
+                                view.run_prefix(chain.steps.len(), cx);
+                            }
+                        })))
+                    .child(Button::new("dismiss-chain-run").small().ghost().label("Dismiss")
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.confirm_run = None;
+                            cx.notify();
+                        }))))
+            })
+            .when(stale, |el| el.child(div().text_xs().text_color(cx.theme().muted_foreground)
+                .child("Showing the previous run snapshot. Changes apply to the next run.")))
             .children(self.error.as_ref().map(|error| {
                 div()
                     .px_2p5()
@@ -1151,6 +1406,14 @@ mod tests {
             .unwrap();
     }
 
+    #[test]
+    fn response_excerpt_respects_utf8_boundaries() {
+        let body = format!("{}é", "a".repeat(super::RESPONSE_PREVIEW_BYTES - 1));
+        let excerpt = super::response_excerpt(&body);
+        assert!(excerpt.ends_with("[Preview truncated]"));
+        assert!(!excerpt.contains('é'));
+    }
+
     fn check_sheet_run() {
         let root = tempfile::tempdir().unwrap();
         let store = ProjectStore::at(root.path());
@@ -1238,6 +1501,11 @@ mod tests {
                 ChainStepOutcome::Passed { status: 200 }
             );
             assert_eq!(view.reports[0].captures, [0]);
+            assert_eq!(
+                view.reports[0].capture_types,
+                [fastman_core::JsonValueType::String]
+            );
+            assert!(view.previews.is_empty());
             assert!(!format!("{:?}", view.reports).contains("masked-canary"));
             assert!(view.render_result(0, cx).is_some());
         });
@@ -1263,9 +1531,22 @@ mod tests {
                         && rule.sensitive
                         && matches!(&rule.source, CaptureSource::LinkedJsonField { pointer } if pointer == &field.pointer)
                 }));
+                view.validate(cx);
+                assert_eq!(view.validated_definition.as_ref(), Some(&saved));
+                view.duplicate(window, cx);
+                assert!(view.error.is_none(), "{:?}", view.error);
+                assert_ne!(view.original.id, chain.id);
+                assert_eq!(view.original.steps, saved.steps);
+                assert_eq!(view.original.name, "Capture chain copy");
+                assert!(view.reports.is_empty());
             });
         })
         .unwrap();
+        cx.update(|cx| {
+            let project = workspace.read(cx).current();
+            assert_eq!(project.chains.len(), 2);
+            assert!(project.chains.contains(&chain));
+        });
         server.join().unwrap();
     }
 }

@@ -227,6 +227,8 @@ pub struct ChainStepReport {
     pub response: Option<ChainResponsePreview>,
     /// Indices into the step's configured capture rules. No values are retained.
     pub captures: Vec<usize>,
+    /// Value types in the same order as the capture indices.
+    pub capture_types: Vec<crate::JsonValueType>,
     /// Failed checks in definition order, without expected or actual values.
     pub assertion_failures: Vec<crate::AssertionFailure>,
 }
@@ -317,7 +319,33 @@ pub async fn run_chain_observed(
     secret_store: &dyn SecretStore,
     options: ChainRunOptions<'_>,
     cancel: impl Future<Output = ()>,
-    mut progress: impl FnMut(&ChainStepReport, Option<&crate::HttpResponse>),
+    progress: impl FnMut(&ChainStepReport, Option<&crate::HttpResponse>),
+) -> Result<Vec<ChainStepReport>, ChainExecutionError> {
+    run_chain_controlled(
+        project,
+        chain_id,
+        env_id,
+        secret_store,
+        options,
+        cancel,
+        (|_| async {}, progress),
+    )
+    .await
+}
+
+/// The before-step hook runs only for runnable steps. Waiting in the hook is
+/// interruptible and counts against the run deadline, but not the step time.
+pub async fn run_chain_controlled<BeforeStep: Future<Output = ()>>(
+    project: &Project,
+    chain_id: &str,
+    env_id: Option<&str>,
+    secret_store: &dyn SecretStore,
+    options: ChainRunOptions<'_>,
+    cancel: impl Future<Output = ()>,
+    (mut before_step, mut progress): (
+        impl FnMut(usize) -> BeforeStep,
+        impl FnMut(&ChainStepReport, Option<&crate::HttpResponse>),
+    ),
 ) -> Result<Vec<ChainStepReport>, ChainExecutionError> {
     let deadline = Instant::now() + options.timeout.min(MAX_RUN_TIME);
     let deadline_timer = sleep_until(deadline);
@@ -425,10 +453,11 @@ pub async fn run_chain_observed(
     let mut unavailable_captures = BTreeSet::new();
     let mut outcomes = Vec::with_capacity(plan.len());
     for (step, request, origin) in plan {
-        let started = Instant::now();
+        let mut started = Instant::now();
         let mut failure = None;
         let mut preview = None;
         let mut captures = Vec::new();
+        let mut capture_types = Vec::new();
         let mut received = None;
         let mut checks = Vec::new();
         let outcome = match origin {
@@ -436,6 +465,8 @@ pub async fn run_chain_observed(
             Some(_) if aborted || (stopped && !step.always_run) => ChainStepOutcome::Skipped,
             Some(origin) => {
                 let send = async {
+                    before_step(outcomes.len()).await;
+                    started = Instant::now();
                     if Instant::now() >= deadline {
                         return Err(ChainFailure::RunTimeout);
                     }
@@ -500,9 +531,14 @@ pub async fn run_chain_observed(
                                                 CaptureSource::LinkedJsonField { .. }
                                             ) || sources
                                                 .contains(&(step.id.clone(), rule.name.clone()));
-                                            (active
-                                                && context.has_step_capture(&step.id, &rule.name))
-                                            .then_some(index)
+                                            if active {
+                                                let kind = context
+                                                    .step_capture_type(&step.id, &rule.name)?;
+                                                capture_types.push(kind);
+                                                Some(index)
+                                            } else {
+                                                None
+                                            }
                                         }),
                                 );
                                 ChainStepOutcome::Passed { status }
@@ -560,6 +596,7 @@ pub async fn run_chain_observed(
             failure,
             response: preview,
             captures,
+            capture_types,
             assertion_failures: checks,
         };
         progress(&report, received.as_ref());
@@ -727,6 +764,103 @@ mod tests {
                 name: String::new(),
             });
         assert!(validate_chain_inputs(&invalid).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_paused_boundary_resumes_the_same_cookie_session_or_cancels_without_sending() {
+        for cancel_run in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let project = two_step_project(&origin, 5_000);
+            let (paused, at_boundary) = tokio::sync::oneshot::channel();
+            let (mut resume, resumed) = tokio::sync::oneshot::channel();
+            let (cancel, cancelled) = tokio::sync::oneshot::channel();
+
+            let server = async {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(stream.read_u8().await.unwrap());
+                }
+                stream.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\nSet-Cookie: session=fixture\r\n\r\n").await.unwrap();
+                drop(stream);
+                at_boundary.await.unwrap();
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(30), listener.accept())
+                        .await
+                        .is_err()
+                );
+                if cancel_run {
+                    cancel.send(()).unwrap();
+                    // Keep the pause gate closed until the runner drops its receiver.
+                    resume.closed().await;
+                } else {
+                    resume.send(()).unwrap();
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let mut request = Vec::new();
+                    while !request.ends_with(b"\r\n\r\n") {
+                        request.push(stream.read_u8().await.unwrap());
+                    }
+                    assert!(
+                        String::from_utf8(request)
+                            .unwrap()
+                            .contains("cookie: session=fixture\r\n")
+                    );
+                    stream
+                        .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                        .await
+                        .unwrap();
+                }
+            };
+            let (mut paused, mut resumed) = (Some(paused), Some(resumed));
+            let store = MemorySecretStore::new();
+            let run = run_chain_controlled(
+                &project,
+                "fixture",
+                None,
+                &store,
+                ChainRunOptions {
+                    primary_origin: &origin,
+                    trusted_origins: &[],
+                    timeout: Duration::from_secs(5),
+                    fail_on_http_error: false,
+                },
+                async {
+                    if cancelled.await.is_err() {
+                        pending::<()>().await;
+                    }
+                },
+                (
+                    |index| {
+                        let pause =
+                            (index == 1).then(|| (paused.take().unwrap(), resumed.take().unwrap()));
+                        async move {
+                            if let Some((paused, resumed)) = pause {
+                                paused.send(()).unwrap();
+                                resumed.await.unwrap();
+                            }
+                        }
+                    },
+                    |_: &ChainStepReport, _: Option<&crate::HttpResponse>| {},
+                ),
+            );
+            let (report, ()) =
+                tokio::time::timeout(Duration::from_secs(6), async { tokio::join!(run, server) })
+                    .await
+                    .unwrap();
+            let report = report.unwrap();
+            assert_eq!(report[0].outcome, ChainStepOutcome::Passed { status: 200 });
+            if cancel_run {
+                assert_eq!(report[1].failure, Some(ChainFailure::Cancelled));
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(30), listener.accept())
+                        .await
+                        .is_err()
+                );
+            } else {
+                assert_eq!(report[1].outcome, ChainStepOutcome::Passed { status: 204 });
+            }
+        }
     }
 
     #[tokio::test]

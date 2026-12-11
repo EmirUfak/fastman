@@ -70,6 +70,11 @@ impl ChainCanvas {
             .set_offset(point(current.x * ratio, px(0.)));
     }
 
+    fn pan_to(&self, x: Pixels) {
+        let x = x.clamp(-self.scroll_handle.max_offset().x, px(0.));
+        self.scroll_handle.set_offset(point(x, px(0.)));
+    }
+
     fn reset_view(&mut self) {
         self.zoom = 1.0;
         self.scroll_handle.set_offset(point(px(0.), px(0.)));
@@ -77,7 +82,7 @@ impl ChainCanvas {
 }
 
 impl Render for ChainCanvas {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(sheet_entity) = self.sheet.upgrade() else {
             return div().flex_1().into_any_element();
         };
@@ -274,7 +279,11 @@ impl Render for ChainCanvas {
         let step_count = sheet.steps.len();
         let running = sheet.running;
 
-        for (index, draft) in sheet.steps.iter().enumerate() {
+        let left = (-f32::from(self.scroll_handle.offset().x)).max(0.0);
+        let width = f32::from(window.viewport_size().width);
+        let first = ((left - origin_x - step_pitch) / step_pitch).max(0.0) as usize;
+        let last = ((left + width - origin_x + step_pitch) / step_pitch).max(0.0) as usize;
+        for (index, draft) in sheet.steps.iter().enumerate().take(last + 1).skip(first) {
             let x = origin_x + index as f32 * step_pitch;
             let y = origin_y;
             let request = request_by_id.get(draft.step.request_id.as_str()).copied();
@@ -284,17 +293,15 @@ impl Render for ChainCanvas {
                     "Disabled"
                 } else if request.is_none() {
                     "Needs request"
-                } else if running && index == sheet.reports.len() {
-                    "Running"
                 } else {
-                    "Ready"
+                    sheet.pending_step_state(index)
                 },
                 step_state,
             );
             let status_color = match report.map(|r| &r.outcome) {
                 Some(ChainStepOutcome::Passed { .. }) => success,
                 Some(ChainStepOutcome::RequestFailed | ChainStepOutcome::CheckFailed(_)) => danger,
-                _ if running && index == sheet.reports.len() => info,
+                _ if matches!(state, "Running" | "Paused") => info,
                 _ if draft.step.always_run => warning,
                 _ => muted,
             };
@@ -676,7 +683,13 @@ impl Render for ChainCanvas {
                     .child(div().text_color(muted).child(format!("{total_ms} ms")))
             })
             .when(running, |el| {
-                el.child(div().text_color(info).child("Running…"))
+                el.child(div().text_color(info).child(
+                    if matches!(sheet.activity, Some(super::StepActivity::Paused(_))) {
+                        "Paused"
+                    } else {
+                        "Running…"
+                    },
+                ))
             });
 
         // Bottom-left zoom controls pill
@@ -750,13 +763,12 @@ impl Render for ChainCanvas {
                     view.dragging = Some((event.position, view.scroll_handle.offset()));
                 }),
             )
-            .on_mouse_move(cx.listener(|view, event: &MouseMoveEvent, window, cx| {
+            .on_mouse_move(cx.listener(|view, event: &MouseMoveEvent, _, cx| {
                 if let Some((start, origin)) = view.dragging {
                     if event.pressed_button == Some(MouseButton::Left) {
                         cx.stop_propagation();
-                        view.scroll_handle
-                            .set_offset(point(origin.x + (event.position.x - start.x), px(0.)));
-                        window.refresh();
+                        view.pan_to(origin.x + (event.position.x - start.x));
+                        cx.notify();
                     } else {
                         view.dragging = None;
                     }
@@ -774,7 +786,7 @@ impl Render for ChainCanvas {
                     view.dragging = None;
                 }),
             )
-            .on_scroll(cx.listener(|view, event: &ScrollEvent, window, cx| {
+            .on_scroll(cx.listener(|view, event: &ScrollEvent, _, cx| {
                 let delta = event.delta.pixel_delta(px(40.));
                 if event.modifiers.control || event.modifiers.platform {
                     cx.stop_propagation();
@@ -785,12 +797,16 @@ impl Render for ChainCanvas {
                     };
                     view.set_zoom(view.zoom + step);
                     cx.notify();
-                } else if f32::from(delta.x).abs() < 0.5 && f32::from(delta.y).abs() > 0.0 {
+                } else {
                     cx.stop_propagation();
+                    let delta = if f32::from(delta.x).abs() < 0.5 {
+                        delta.y * 1.6
+                    } else {
+                        delta.x
+                    };
                     let offset = view.scroll_handle.offset();
-                    view.scroll_handle
-                        .set_offset(point(offset.x + delta.y * 1.6, px(0.)));
-                    window.refresh();
+                    view.pan_to(offset.x + delta);
+                    cx.notify();
                 }
             }))
             .child(world);

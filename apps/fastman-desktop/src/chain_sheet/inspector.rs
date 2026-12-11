@@ -217,6 +217,19 @@ impl ChainSheet {
                         .placeholder("Pick a saved request…"),
                 ),
             )
+            .children(request.map(|request| {
+                let request_id = request.id.clone();
+                Button::new("open-step-request")
+                    .ghost()
+                    .small()
+                    .label("Open request")
+                    .disabled(self.running)
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        let _ = view.workspace.update(cx, |workspace, cx| {
+                            workspace.open_request(request_id.clone(), window, cx);
+                        });
+                    }))
+            }))
             .child(
                 Button::new("inspector-run-to")
                     .outline()
@@ -395,6 +408,7 @@ impl ChainSheet {
                     .overflow_y_scroll()
                     .px_4()
                     .py_3()
+                    .children(self.render_step_details(index, cx))
                     .child(self.render_expect_section(index, cx)),
             );
 
@@ -1152,8 +1166,84 @@ impl ChainSheet {
         section.into_any_element()
     }
 
-    fn render_inline_result_badge(&self, index: usize, cx: &App) -> Option<AnyElement> {
+    fn render_step_details(&self, index: usize, cx: &Context<Self>) -> Option<AnyElement> {
         let report = self.reports.get(index)?;
+        let step = self.run_definition.as_ref()?.steps.get(index)?;
+        let response = report.response.as_ref()?;
+        let preview = self.previews.get(&index);
+        let revealed = self.revealed_preview == Some(index);
+        let canceled = report.failure == Some(fastman_core::ChainFailure::Cancelled);
+        let mut details = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .pb_3()
+            .text_xs()
+            .child(format!(
+                "Response: {} bytes{}",
+                response.bytes_received,
+                if response.truncated {
+                    " (truncated)"
+                } else {
+                    ""
+                }
+            ))
+            .children(step.assertions.iter().enumerate().map(|(rule, _)| {
+                let result = if report
+                    .assertion_failures
+                    .iter()
+                    .any(|failure| failure.rule_index == rule)
+                {
+                    "Failed"
+                } else if canceled {
+                    "Not run"
+                } else {
+                    "Passed"
+                };
+                div().child(format!("Check {}: {result}", rule + 1))
+            }))
+            .children(
+                report
+                    .captures
+                    .iter()
+                    .zip(&report.capture_types)
+                    .filter_map(|(&capture, kind)| {
+                        let name = &step.captures.get(capture)?.name;
+                        Some(div().child(format!("Captured {name} · {}", kind.as_str())))
+                    }),
+            );
+        if let Some(preview) = preview {
+            details = details.child(
+                Button::new("reveal-raw-response")
+                    .ghost()
+                    .xsmall()
+                    .label(if revealed {
+                        "Hide response body"
+                    } else {
+                        "Reveal response body"
+                    })
+                    .tooltip("Raw response excerpt. May contain credentials.")
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.revealed_preview = if revealed { None } else { Some(index) };
+                        cx.notify();
+                    })),
+            );
+            if revealed {
+                details = details.child(
+                    div()
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .child(fastman_core::security::sanitize_terminal_body(preview)),
+                );
+            }
+        }
+        Some(details.into_any_element())
+    }
+
+    fn render_inline_result_badge(&self, index: usize, cx: &App) -> Option<AnyElement> {
+        let Some(report) = self.reports.get(index) else {
+            let state = self.pending_step_state(index);
+            return (state != "Ready").then(|| div().text_xs().child(state).into_any_element());
+        };
         let tone = match report.outcome {
             ChainStepOutcome::Passed { .. } => cx.theme().success,
             ChainStepOutcome::RequestFailed | ChainStepOutcome::CheckFailed(_) => cx.theme().danger,

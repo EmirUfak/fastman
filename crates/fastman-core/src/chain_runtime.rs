@@ -109,12 +109,19 @@ impl ChainRunContext {
             .map(|entry| entry.source_step_id.as_str())
     }
 
-    pub(crate) fn has_step_capture(&self, step_id: &str, name: &str) -> bool {
-        self.capture_origin(name) == Some(step_id)
-            || self
-                .sources
-                .get(&(step_id.to_owned(), name.to_owned()))
-                .is_some_and(Option::is_some)
+    pub(crate) fn step_capture_type(
+        &self,
+        step_id: &str,
+        name: &str,
+    ) -> Option<crate::JsonValueType> {
+        let captured = if self.capture_origin(name) == Some(step_id) {
+            &self.captures.get(name)?.captured
+        } else {
+            self.sources
+                .get(&(step_id.to_owned(), name.to_owned()))?
+                .as_ref()?
+        };
+        Some(crate::JsonValueType::from(&captured.value))
     }
 
     /// Commit one executed step's captures atomically, only after assertions pass.

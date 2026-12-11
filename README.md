@@ -87,6 +87,10 @@ Chain checks support status equality and ranges, header presence and equality, J
 
 Steps stop the chain on failure by default. Enable **Continue on failure** on a step to attempt later steps after it fails. The run still fails, and steps that need an unpublished capture fail before sending a request.
 
+In the desktop chain editor, **Run to here** runs the selected step and its prerequisites in a fresh session. **Pause after step** waits at the next runnable step; **Resume** keeps that run's snapshot and cookies. **Cancel run** also works while paused. Requests that may change server data prompt for confirmation; cancellation does not undo changes already made by the server.
+
+The step inspector shows check results, capture names and types, and response metadata. For debugging, enable **Raw previews** under **Origins** before a run, then use **Reveal response body** on a step. Previews are limited to 4 KiB per step, may contain secrets, and are never saved.
+
 Importing a collection creates a new project and never runs any requests or scripts. If the collection contains secrets, you must pass either `--strip-secrets` or `--allow-plaintext-secrets`. Terminal control characters in output are escaped unless you pass `send --raw`.
 
 ### Where data is stored

@@ -141,15 +141,9 @@ impl Rule {
             AssertionRule::JsonFieldExists { pointer } => {
                 (Kind::JsonExists, pointer, String::new())
             }
-            AssertionRule::JsonFieldType { pointer, expected } => (
-                Kind::JsonType,
-                pointer,
-                serde_json::to_value(expected)
-                    .unwrap()
-                    .as_str()
-                    .unwrap()
-                    .to_owned(),
-            ),
+            AssertionRule::JsonFieldType { pointer, expected } => {
+                (Kind::JsonType, pointer, expected.as_str().to_owned())
+            }
             AssertionRule::JsonNumber {
                 pointer,
                 comparison,
