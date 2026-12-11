@@ -104,6 +104,32 @@ The step inspector shows check results, capture names and types, and response me
 
 Importing a collection creates a new project and never runs any requests or scripts. If the collection contains secrets, you must pass either `--strip-secrets` or `--allow-plaintext-secrets`. Terminal control characters in output are escaped unless you pass `send --raw`.
 
+### Binary and multipart uploads
+
+In the desktop request editor, choose **Body → Binary / Multipart** and enter one of these JSON bodies. These are also the `body` values in saved requests used by `send` and `chain run`.
+
+```json
+{"kind":"bytes","value":[0,255,128]}
+```
+
+```json
+{"kind":"file","value":{"name":"sample.bin","length":3}}
+```
+
+```json
+{"kind":"multipart","value":[
+  {"name":"message","kind":"text","text":"Hello {{name}}","content_type":"text/plain"},
+  {"name":"attachment","kind":"file","file":{"name":"sample.bin","length":3},
+   "filename":"attachment.bin","content_type":"application/octet-stream"}
+]}
+```
+
+Inline bytes are saved as part of the request. File bodies save only a reference, and file contents stream in 64 KiB chunks. To enable file uploads, launch Fastman with both `FASTMAN_UPLOAD_DIR` (an absolute path to a dedicated directory containing only approved files) and `FASTMAN_UPLOAD_ORIGIN` (the exact destination origin, for example `https://api.example.com` without a trailing slash). Approval applies to any saved request targeting that origin in that process.
+
+Each reference must name a regular file directly in that directory. Paths, symlinks, files over 1 TiB, and length mismatches are rejected. For same-length changes between runs, set the optional `modified_ms` field to the file's modification timestamp in Unix milliseconds. File uploads do not follow redirects or retry. Leave multipart's top-level `Content-Type` and body framing headers unset so Fastman can generate the boundary and length.
+
+Postman collection imports support multipart text fields and warn when a file-backed body is skipped. cURL import warns about file or multipart flags it cannot represent; cURL export reports binary, file, and multipart bodies as unsupported.
+
 ### Where data is stored
 
 Each project is a JSON file (`schema_version = 1`) in the OS local data directory, or in `FASTMAN_HOME` if that is set. `Auth` credentials are kept in memory only, `Secret` variables are stored in the OS credential store (Windows Credential Manager, macOS Keychain, or Linux `secret-tool`), and `Env` variables read process environment variables at runtime. **Custom headers, query params, bodies, and plain variable values *are* saved to disk**, so don't put secrets in them. See [SECURITY.md](SECURITY.md#security-model--known-caveats).

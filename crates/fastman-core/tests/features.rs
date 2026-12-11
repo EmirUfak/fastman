@@ -81,6 +81,54 @@ fn import_reports_unsupported_features_and_preserves_body() {
     assert!(collection_v21("not json").is_err());
 }
 
+#[test]
+fn imports_multipart_text_but_never_imports_file_references() {
+    let input = r#"{"info":{"name":"Uploads","schema":"https://example.com/schema/collection/v2.1.0/collection.json"},
+      "item":[{"name":"Text parts","request":{
+        "method":"POST","url":"https://example.com",
+        "header":[{"key":"Content-Type","value":"multipart/form-data; boundary=stale"}],
+        "body":{"mode":"formdata","formdata":[
+          {"key":"message","type":"text","value":"hello","contentType":"text/plain"},
+          {"key":"password","type":"text","value":"example-secret"}
+        ]}
+      }},{"name":"File part","request":{
+        "method":"POST","url":"https://example.com",
+        "body":{"mode":"formdata","formdata":[{"key":"file","type":"file","src":"never-import.bin"}]}
+      }},{"name":"Binary file","request":{
+        "method":"POST","url":"https://example.com",
+        "body":{"mode":"file","file":{"src":"never-import.bin"}}
+      }}]}"#;
+    let mut report = collection_v21(input).unwrap();
+    assert_eq!(report.warnings.len(), 2);
+    assert_eq!(report.sensitive_fields.len(), 1);
+    report.sanitize_credentials();
+    let requests = &report.project.collections[0].requests;
+    assert_eq!(
+        requests[0].body,
+        HttpBody::Multipart(vec![fastman_core::MultipartPart {
+            name: "message".into(),
+            content_type: Some("text/plain".into()),
+            value: fastman_core::MultipartValue::Text {
+                text: "hello".into()
+            },
+        }])
+    );
+    assert!(requests[0].headers.is_empty());
+    assert_eq!(requests[1].body, HttpBody::None);
+    assert_eq!(requests[2].body, HttpBody::None);
+    assert!(
+        !serde_json::to_string(&report.project)
+            .unwrap()
+            .contains("never-import.bin")
+    );
+    assert!(
+        fastman_core::curl::to_curl(&requests[0], &BTreeMap::new())
+            .unwrap_err()
+            .to_string()
+            .contains("does not support")
+    );
+}
+
 async fn exchange(
     mut request: ApiRequest,
     variables: BTreeMap<String, String>,

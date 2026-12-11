@@ -431,6 +431,10 @@ fn prepare_chain<'a>(
         let url = engine
             .resolve_url(request, &step_variables, &Default::default())
             .map_err(|_| invalid("invalid or unapproved request destination"))?;
+        if request.body.has_upload_file() {
+            crate::upload::approved_root(&url)
+                .map_err(|_| invalid("upload directory or destination origin is not approved"))?;
+        }
         let mut step = step.clone();
         step.captures.retain(|rule| {
             !matches!(rule.source, CaptureSource::LinkedJsonField { .. })

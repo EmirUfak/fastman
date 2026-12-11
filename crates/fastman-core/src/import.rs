@@ -2,7 +2,10 @@
 //! Scripts, auth inheritance, file uploads and complex protocol requests are
 //! not executed and are reported as unsupported rather than silently emulated.
 
-use crate::model::{ApiRequest, Collection, Folder, HttpBody, KeyValue, MAX_FOLDER_DEPTH, Project};
+use crate::model::{
+    ApiRequest, Collection, Folder, HttpBody, KeyValue, MAX_FOLDER_DEPTH, MultipartPart,
+    MultipartValue, Project,
+};
 use crate::security::{
     SanitizeSummary, SensitiveFieldFinding, collect_sensitive_request_findings,
     is_valid_http_method, sanitize_request_credentials, validate_template_or_http_url,
@@ -286,6 +289,52 @@ fn request(item: &Value, warnings: &mut Vec<String>) -> Result<Option<ApiRequest
                     .collect();
                 result.body = HttpBody::FormUrlEncoded(values);
             }
+            Some("formdata") => {
+                let parts = body
+                    .get("formdata")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter(|part| part.get("disabled").and_then(Value::as_bool) != Some(true))
+                    .map(|part| {
+                        if part.get("src").is_some()
+                            || !matches!(
+                                part.get("type").and_then(Value::as_str),
+                                None | Some("text")
+                            )
+                        {
+                            return None;
+                        }
+                        Some(MultipartPart {
+                            name: part.get("key")?.as_str()?.to_owned(),
+                            content_type: part
+                                .get("contentType")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned),
+                            value: MultipartValue::Text {
+                                text: part.get("value")?.as_str()?.to_owned(),
+                            },
+                        })
+                    })
+                    .collect::<Option<Vec<_>>>();
+                if let Some(parts) = parts {
+                    if !parts.is_empty() {
+                        result.headers.retain(|header| {
+                            !header.key.eq_ignore_ascii_case("content-type")
+                                || !header
+                                    .value
+                                    .to_ascii_lowercase()
+                                    .starts_with("multipart/form-data")
+                        });
+                        result.body = HttpBody::Multipart(parts);
+                    }
+                } else {
+                    warnings.push(format!(
+                        "Multipart body not imported for {name}: file-backed or unsupported part"
+                    ));
+                }
+            }
+            Some("file") => warnings.push(format!("File body not imported for {name}")),
             Some(_) => warnings.push(format!("Unsupported body type in {name}")),
             None => {}
         }

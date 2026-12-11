@@ -13,8 +13,13 @@ anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
-reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "gzip", "brotli", "deflate", "form", "http2", "system-proxy", "cookies"] }
-tokio = { workspace = true, features = ["macros", "time"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "gzip", "brotli", "deflate", "form", "http2", "system-proxy", "cookies", "multipart", "stream"] }
+tokio = { workspace = true, features = ["macros", "time", "fs", "io-util"] }
+
+futures-util = { version = "0.3.34", default-features = false }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "io-util", "time", "sync"] }

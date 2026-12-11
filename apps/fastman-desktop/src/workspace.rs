@@ -658,7 +658,7 @@ impl WorkspaceView {
             self.draft_sensitive_findings.clear();
             return;
         }
-        let draft = self.snapshot_draft_request(cx);
+        let draft = self.snapshot_draft_request_lenient(cx);
         self.template_inspection =
             fastman_core::template::inspect_request_with_secrets(&draft, &self.resolved_variables);
         let mut findings = Vec::new();
@@ -1037,6 +1037,12 @@ impl WorkspaceView {
             HttpBody::Text(text) => {
                 self.body_kind = BodyKind::Text;
                 Self::set_editor(&self.body_editor, text, window, cx);
+                self.form_table.clear();
+            }
+            body @ (HttpBody::Bytes(_) | HttpBody::File(_) | HttpBody::Multipart(_)) => {
+                self.body_kind = BodyKind::Upload;
+                let json = serde_json::to_string_pretty(&body).expect("serializable request body");
+                Self::set_editor(&self.body_editor, json, window, cx);
                 self.form_table.clear();
             }
             HttpBody::FormUrlEncoded(pairs) => {
@@ -2710,7 +2716,14 @@ impl WorkspaceView {
         if self.selected_id.is_none() {
             return;
         }
-        let mut snap = self.snapshot_draft_request(cx);
+        let (mut snap, preserve_upload_editor) = match self.snapshot_draft_request(cx) {
+            Ok(snap) => (snap, None),
+            Err(_) if self.body_kind == BodyKind::Upload => (
+                self.snapshot_draft_request_lenient(cx),
+                Some(self.body_editor.read(cx).value().to_string()),
+            ),
+            Err(_) => return,
+        };
         let summary = sanitize_request_credentials(&mut snap);
         if summary.moved_to_session_auth == 0 && summary.stripped_fields == 0 {
             return;
@@ -2718,6 +2731,12 @@ impl WorkspaceView {
         self.editing_request_name = false;
         self.suppress_dirty = true;
         self.populate_editor_from_request(snap, true, window, cx);
+        if let Some(raw_upload_body) = preserve_upload_editor {
+            self.body_kind = BodyKind::Upload;
+            self.body_editor.update(cx, |editor, cx| {
+                editor.set_value(raw_upload_body, window, cx);
+            });
+        }
         self.suppress_dirty = false;
         self.refresh_kv_counts(cx);
         self.refresh_body_json_valid(cx);
@@ -4350,7 +4369,7 @@ mod tests {
                     view.toggle_verify_tls(cx);
                     assert!(!view.verify_tls);
                     assert!(view.dirty);
-                    assert!(!view.snapshot_draft_request(cx).verify_tls);
+                    assert!(!view.snapshot_draft_request(cx).unwrap().verify_tls);
 
                     assert!(view.save(None, cx));
                     assert!(view.dirty);
@@ -4856,7 +4875,7 @@ mod tests {
             );
             assert!(!v.draft_sensitive_findings.is_empty());
 
-            let req = v.snapshot_draft_request(cx);
+            let req = v.snapshot_draft_request(cx).unwrap();
             let redacted = curl::to_curl_export_with_secrets(
                 &req,
                 &v.resolved_variables.values,

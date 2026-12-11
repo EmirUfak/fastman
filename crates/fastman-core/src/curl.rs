@@ -512,6 +512,9 @@ pub fn to_curl_export_with_secrets(
 
     match &request.body {
         HttpBody::None => {}
+        HttpBody::Bytes(_) | HttpBody::File(_) | HttpBody::Multipart(_) => {
+            bail!("cURL export does not support binary, file, or multipart request bodies");
+        }
         HttpBody::Json(text) => {
             if !has_content_type {
                 parts.push("-H 'Content-Type: application/json'".to_owned());

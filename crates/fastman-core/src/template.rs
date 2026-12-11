@@ -374,9 +374,16 @@ fn inspect_request_parts(
     );
 
     match &request.body {
-        HttpBody::None => {}
+        HttpBody::None | HttpBody::Bytes(_) | HttpBody::File(_) => {}
         HttpBody::Text(text) | HttpBody::Json(text) => {
             scan_field(text, variables, &mut missing_variables, &mut unclosed);
+        }
+        HttpBody::Multipart(parts) => {
+            for part in parts {
+                if let crate::MultipartValue::Text { text } = &part.value {
+                    scan_field(text, variables, &mut missing_variables, &mut unclosed);
+                }
+            }
         }
         HttpBody::FormUrlEncoded(rows) => {
             scan_pairs(rows, variables, &mut missing_variables, &mut unclosed);

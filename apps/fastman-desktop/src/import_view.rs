@@ -278,7 +278,9 @@ impl WorkspaceView {
     }
 
     fn non_url_draft_differs_from_saved(&self, saved: &ApiRequest, cx: &App) -> bool {
-        let snap = self.snapshot_draft_request(cx);
+        let Ok(snap) = self.snapshot_draft_request(cx) else {
+            return true;
+        };
         snap.name != saved.name.trim()
             || snap.method != saved.method
             || snap.params != saved.params

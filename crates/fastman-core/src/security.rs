@@ -1,6 +1,6 @@
 //! Shared security validation, credential classification, sanitization, and hashing helpers.
 
-use crate::model::{ApiRequest, Auth, HttpBody, KeyValue};
+use crate::model::{ApiRequest, Auth, HttpBody, KeyValue, MultipartValue};
 use anyhow::{Result, bail};
 use std::collections::HashSet;
 
@@ -318,6 +318,12 @@ impl std::fmt::Display for SensitiveFieldFinding {
     }
 }
 
+fn is_literal_sensitive_field(name: &str, value: &str) -> bool {
+    is_sensitive_param_name(name)
+        && !value.trim().is_empty()
+        && !is_pure_template_secret_value(value)
+}
+
 pub fn collect_sensitive_request_findings(
     request: &ApiRequest,
     out: &mut Vec<SensitiveFieldFinding>,
@@ -378,18 +384,25 @@ pub fn collect_sensitive_request_findings(
             }
         }
     }
+    let mut inspect_form_field = |name: &str, value: &str, location: &str| {
+        if is_literal_sensitive_field(name, value) {
+            out.push(SensitiveFieldFinding {
+                request_name: request.name.clone(),
+                location: location.to_owned(),
+                field_name: name.trim().to_owned(),
+            });
+        }
+    };
     match &request.body {
         HttpBody::FormUrlEncoded(rows) => {
             for row in rows {
-                if is_sensitive_param_name(&row.key)
-                    && !row.value.trim().is_empty()
-                    && !is_pure_template_secret_value(&row.value)
-                {
-                    out.push(SensitiveFieldFinding {
-                        request_name: request.name.clone(),
-                        location: "form field".to_owned(),
-                        field_name: row.key.trim().to_owned(),
-                    });
+                inspect_form_field(&row.key, &row.value, "form field");
+            }
+        }
+        HttpBody::Multipart(parts) => {
+            for part in parts {
+                if let MultipartValue::Text { text } = &part.value {
+                    inspect_form_field(&part.name, text, "multipart field");
                 }
             }
         }
@@ -404,7 +417,7 @@ pub fn collect_sensitive_request_findings(
                 });
             }
         }
-        HttpBody::None | HttpBody::Text(_) => {}
+        HttpBody::None | HttpBody::Text(_) | HttpBody::Bytes(_) | HttpBody::File(_) => {}
     }
 }
 
@@ -524,16 +537,19 @@ pub fn sanitize_request_credentials(request: &mut ApiRequest) -> SanitizeSummary
     }
 
     // 5. Request body fields.
+    let mut keep_form_field = |name: &str, value: &str| {
+        let sensitive = is_literal_sensitive_field(name, value);
+        summary.stripped_fields += usize::from(sensitive);
+        !sensitive
+    };
     match &mut request.body {
         HttpBody::FormUrlEncoded(rows) => {
-            rows.retain(|row| {
-                let sensitive = is_sensitive_param_name(&row.key)
-                    && !row.value.trim().is_empty()
-                    && !is_pure_template_secret_value(&row.value);
-                if sensitive {
-                    summary.stripped_fields += 1;
-                }
-                !sensitive
+            rows.retain(|row| keep_form_field(&row.key, &row.value));
+        }
+        HttpBody::Multipart(parts) => {
+            parts.retain(|part| match &part.value {
+                MultipartValue::Text { text } => keep_form_field(&part.name, text),
+                MultipartValue::File { .. } => true,
             });
         }
         HttpBody::Json(raw) => {
@@ -549,7 +565,7 @@ pub fn sanitize_request_credentials(request: &mut ApiRequest) -> SanitizeSummary
                 }
             }
         }
-        HttpBody::None | HttpBody::Text(_) => {}
+        HttpBody::None | HttpBody::Text(_) | HttpBody::Bytes(_) | HttpBody::File(_) => {}
     }
 
     summary

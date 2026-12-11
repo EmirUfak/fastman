@@ -1,13 +1,18 @@
-use crate::model::{ApiRequest, Auth, HttpBody, KeyValue};
+use crate::model::{ApiRequest, Auth, HttpBody, KeyValue, MultipartValue};
 use crate::secrets::ResolvedVariables;
 use crate::security::{
     is_sensitive_header_name, is_sensitive_param_name, is_valid_http_method, percent_decode,
     redact_url_secrets,
 };
+use crate::upload::{approved_root, file_body, valid_part_label};
 use reqwest::{
     Client, Method, Url,
     cookie::{CookieStore, Jar},
-    header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue},
+    header::{
+        AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HOST, HeaderMap, HeaderName, HeaderValue,
+        TRANSFER_ENCODING,
+    },
+    multipart::{Form, Part},
 };
 use std::{
     borrow::Cow,
@@ -34,6 +39,7 @@ pub enum HttpError {
     EmptyApiKeyParam,
     InvalidChainOrigin,
     ChainDestination,
+    Upload(&'static str),
     Transport(reqwest::Error),
 }
 
@@ -60,6 +66,7 @@ impl fmt::Display for HttpError {
             Self::ChainDestination => {
                 f.write_str("request destination is not allowed in this chain session")
             }
+            Self::Upload(reason) => write!(f, "Invalid request body: {reason}"),
             Self::Transport(err) => write!(f, "HTTP request failed: {err}"),
         }
     }
@@ -192,9 +199,17 @@ impl HttpEngine {
     fn build_client(
         verify_tls: bool,
         session: Option<&ChainSession>,
+        uploading: bool,
     ) -> Result<Client, reqwest::Error> {
         let chain = session.is_some();
         let policy = reqwest::redirect::Policy::custom(move |attempt| {
+            if uploading {
+                return if chain {
+                    attempt.error("file upload redirect is not allowed")
+                } else {
+                    attempt.stop()
+                };
+            }
             let Some(initial) = attempt.previous().first() else {
                 return attempt.stop();
             };
@@ -207,9 +222,10 @@ impl HttpEngine {
         });
         let mut builder = Client::builder().referer(false).redirect(policy);
         if let Some(session) = session {
-            builder = builder
-                .cookie_provider(Arc::clone(&session.cookies))
-                .retry(reqwest::retry::never());
+            builder = builder.cookie_provider(Arc::clone(&session.cookies));
+        }
+        if chain || uploading {
+            builder = builder.retry(reqwest::retry::never());
         }
         if !verify_tls {
             builder = builder.danger_accept_invalid_certs(true);
@@ -218,7 +234,7 @@ impl HttpEngine {
     }
 
     pub fn new() -> Result<Self, HttpError> {
-        let client = Self::build_client(true, None)?;
+        let client = Self::build_client(true, None, false)?;
         Ok(Self {
             client,
             insecure_client: Arc::new(OnceLock::new()),
@@ -263,7 +279,7 @@ impl HttpEngine {
             origins,
             cookies: Arc::new(Jar::default()),
         });
-        let client = Self::build_client(true, Some(&session))?;
+        let client = Self::build_client(true, Some(&session), false)?;
         Ok(Self {
             client,
             insecure_client: Arc::new(OnceLock::new()),
@@ -483,14 +499,42 @@ impl HttpEngine {
                 }));
             }
         }
+        let has_header = |name: HeaderName| {
+            header_map.contains_key(&name) || auth_header_name.as_ref() == Some(&name)
+        };
+        let uploading = request.body.has_upload_file();
+        let multipart = matches!(&request.body, HttpBody::Multipart(_));
+        if (multipart || uploading || matches!(&request.body, HttpBody::Bytes(_)))
+            && (has_header(CONTENT_LENGTH) || has_header(TRANSFER_ENCODING))
+        {
+            return Err(HttpError::Upload(
+                "body framing headers are generated automatically",
+            ));
+        }
+        if uploading && has_header(HOST) {
+            return Err(HttpError::Upload(
+                "file uploads do not allow a custom Host header",
+            ));
+        }
         let has_content_type = header_map.contains_key(CONTENT_TYPE);
+        let has_binary_content_type = has_header(CONTENT_TYPE);
+        if multipart && has_header(CONTENT_TYPE) {
+            return Err(HttpError::Upload(
+                "remove the top-level Content-Type header for multipart",
+            ));
+        }
+        let upload_root = uploading.then(|| approved_root(&url)).transpose()?;
+        let upload_client;
         let timeout = Duration::from_millis(request.timeout_ms.clamp(100, 300_000));
-        let client = if request.verify_tls {
+        let client = if uploading {
+            upload_client = Self::build_client(request.verify_tls, self.session.as_deref(), true)?;
+            &upload_client
+        } else if request.verify_tls {
             &self.client
         } else if let Some(cached) = self.insecure_client.get() {
             cached
         } else {
-            let built = Self::build_client(false, self.session.as_deref())?;
+            let built = Self::build_client(false, self.session.as_deref(), false)?;
             self.insecure_client.get_or_init(|| built)
         };
         let mut builder = client
@@ -547,6 +591,52 @@ impl HttpEngine {
                 } else {
                     builder.form(&data)
                 }
+            }
+            HttpBody::Bytes(bytes) => {
+                if !has_binary_content_type {
+                    builder = builder.header(CONTENT_TYPE, "application/octet-stream");
+                }
+                builder.body(bytes.clone())
+            }
+            HttpBody::File(spec) => {
+                if !has_binary_content_type {
+                    builder = builder.header(CONTENT_TYPE, "application/octet-stream");
+                }
+                builder.header(CONTENT_LENGTH, spec.length).body(
+                    file_body(upload_root.as_deref().expect("approved file body"), spec).await?,
+                )
+            }
+            HttpBody::Multipart(parts) => {
+                if parts.is_empty() || parts.len() > 128 {
+                    return Err(HttpError::Upload("multipart requires 1 to 128 parts"));
+                }
+                let mut form = Form::new();
+                for part in parts {
+                    if !valid_part_label(&part.name) {
+                        return Err(HttpError::Upload("invalid multipart part name"));
+                    }
+                    let mut payload = match &part.value {
+                        MultipartValue::Text { text } => Part::text(
+                            interpolate_resolved(text, variables, unresolved_secrets)?.into_owned(),
+                        ),
+                        MultipartValue::File { file, filename } => {
+                            let filename = filename.as_deref().unwrap_or(&file.name);
+                            if !valid_part_label(filename) || filename.contains(['/', '\\']) {
+                                return Err(HttpError::Upload("invalid multipart filename"));
+                            }
+                            let root = upload_root.as_deref().expect("approved multipart file");
+                            Part::stream_with_length(file_body(root, file).await?, file.length)
+                                .file_name(filename.to_owned())
+                        }
+                    };
+                    if let Some(content_type) = &part.content_type {
+                        payload = payload
+                            .mime_str(content_type)
+                            .map_err(|_| HttpError::Upload("invalid multipart content type"))?;
+                    }
+                    form = form.part(part.name.clone(), payload);
+                }
+                builder.multipart(form)
             }
         };
         let mut display_secrets = secret_values.to_vec();

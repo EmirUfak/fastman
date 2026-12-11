@@ -80,10 +80,17 @@ pub(super) enum BodyKind {
     Json,
     Text,
     FormUrlEncoded,
+    Upload,
 }
 
 impl BodyKind {
-    const ALL: [Self; 4] = [Self::None, Self::Json, Self::Text, Self::FormUrlEncoded];
+    const ALL: [Self; 5] = [
+        Self::None,
+        Self::Json,
+        Self::Text,
+        Self::FormUrlEncoded,
+        Self::Upload,
+    ];
 
     pub(super) fn is_none(self) -> bool {
         matches!(self, Self::None)
@@ -95,6 +102,7 @@ impl BodyKind {
             Self::Json => "JSON",
             Self::Text => "Text",
             Self::FormUrlEncoded => "Form URL Encoded",
+            Self::Upload => "Binary / Multipart",
         }
     }
 
@@ -104,6 +112,7 @@ impl BodyKind {
             Self::Json => Some("JSON"),
             Self::Text => Some("Text"),
             Self::FormUrlEncoded => Some("Form"),
+            Self::Upload => Some("Binary / Multipart"),
         }
     }
 }
@@ -146,15 +155,40 @@ impl RequestDraft {
 }
 
 impl WorkspaceView {
-    pub(super) fn snapshot_draft_request(&self, cx: &App) -> ApiRequest {
-        let text = |input: &Entity<InputState>| input.read(cx).value().to_string();
-        let timeout_ms = text(&self.timeout).trim().parse().unwrap_or(30_000);
-        let body = match self.body_kind {
+    pub(super) fn snapshot_draft_request(&self, cx: &App) -> Result<ApiRequest> {
+        let body = self.snapshot_draft_body(cx)?;
+        Ok(self.build_draft_request_with_body(body, cx))
+    }
+
+    pub(super) fn snapshot_draft_request_lenient(&self, cx: &App) -> ApiRequest {
+        let body = self.snapshot_draft_body(cx).unwrap_or(HttpBody::None);
+        self.build_draft_request_with_body(body, cx)
+    }
+
+    fn snapshot_draft_body(&self, cx: &App) -> Result<HttpBody> {
+        Ok(match self.body_kind {
             BodyKind::Json => HttpBody::Json(self.body_editor.read(cx).value().to_string()),
             BodyKind::Text => HttpBody::Text(self.body_editor.read(cx).value().to_string()),
             BodyKind::FormUrlEncoded => HttpBody::FormUrlEncoded(self.form_table.to_key_values(cx)),
             BodyKind::None => HttpBody::None,
-        };
+            BodyKind::Upload => {
+                let editor = self.body_editor.read(cx);
+                serde_json::from_str(editor.value().as_ref())
+                    .ok()
+                    .filter(|body| {
+                        matches!(
+                            body,
+                            HttpBody::Bytes(_) | HttpBody::File(_) | HttpBody::Multipart(_)
+                        )
+                    })
+                    .context("Enter a binary, file, or multipart body as JSON")?
+            }
+        })
+    }
+
+    fn build_draft_request_with_body(&self, body: HttpBody, cx: &App) -> ApiRequest {
+        let text = |input: &Entity<InputState>| input.read(cx).value().to_string();
+        let timeout_ms = text(&self.timeout).trim().parse().unwrap_or(30_000);
         let auth = match self.auth_kind {
             AuthKind::Basic => Auth::Basic {
                 username: text(&self.auth_user),
@@ -196,7 +230,7 @@ impl WorkspaceView {
             .trim()
             .parse()
             .context("Timeout must be an integer number of milliseconds")?;
-        let snap = self.snapshot_draft_request(cx);
+        let snap = self.snapshot_draft_request(cx)?;
         Ok(RequestDraft {
             name: snap.name,
             method: snap.method,
@@ -1258,6 +1292,13 @@ impl WorkspaceView {
                             .xsmall()
                             .label(kind.label())
                             .on_click(cx.listener(move |view, _, window, cx| {
+                                if kind == BodyKind::Upload && view.body_kind != kind
+                                    && view.body_editor.read(cx).value().trim().is_empty()
+                                {
+                                    view.body_editor.update(cx, |editor, cx| {
+                                        editor.set_value(r#"{"kind":"bytes","value":[]}"#, window, cx);
+                                    });
+                                }
                                 view.body_kind = kind;
                                 if kind == BodyKind::FormUrlEncoded {
                                     view.form_table.ensure_trailing_blank(
@@ -1384,6 +1425,25 @@ impl WorkspaceView {
                                     view.add_kv_row(KvTableKind::Form, window, cx);
                                 },
                             ))
+                            .into_any_element(),
+                        BodyKind::Upload => div()
+                            .flex_1()
+                            .min_h(px(120.))
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("Edit the body JSON: kind bytes, file, or multipart, with a value. File uploads require FASTMAN_UPLOAD_DIR and FASTMAN_UPLOAD_ORIGIN."),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .child(Editor::new(&self.body_editor).small().h(relative(1.))),
+                            )
                             .into_any_element(),
                         BodyKind::Json | BodyKind::Text => div()
                             .flex_1()

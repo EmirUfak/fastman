@@ -13,6 +13,7 @@ pub mod secrets;
 pub mod security;
 pub mod storage;
 pub mod template;
+mod upload;
 
 pub use assertions::{AssertionError, AssertionFailure, evaluate_assertions};
 pub use captures::{CaptureError, CaptureFailure, CapturedValue, capture_step_response};
@@ -26,7 +27,8 @@ pub use http::{HttpEngine, HttpError, HttpResponse};
 pub use model::{
     ApiRequest, AssertionRule, Auth, CHAIN_SCHEMA_VERSION, CaptureRule, CaptureSource, ChainInput,
     ChainInputTarget, ChainStep, Collection, Environment, Folder, HttpBody, JsonValueType,
-    KeyValue, NumericComparison, Project, RequestChain, SecretRef,
+    KeyValue, MultipartPart, MultipartValue, NumericComparison, Project, RequestChain, SecretRef,
+    UploadFile,
 };
 pub use secrets::{
     MemorySecretStore, OsSecretStore, ResolvedVariables, SecretChangePlan, SecretStore,

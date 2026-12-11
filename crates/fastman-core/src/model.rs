@@ -40,6 +40,52 @@ pub enum HttpBody {
     Text(String),
     Json(String),
     FormUrlEncoded(Vec<KeyValue>),
+    Bytes(Vec<u8>),
+    File(UploadFile),
+    Multipart(Vec<MultipartPart>),
+}
+
+impl HttpBody {
+    pub(crate) fn has_upload_file(&self) -> bool {
+        match self {
+            Self::File(_) => true,
+            Self::Multipart(parts) => parts
+                .iter()
+                .any(|part| matches!(part.value, MultipartValue::File { .. })),
+            _ => false,
+        }
+    }
+}
+
+/// A reference to a file in the explicitly approved upload directory.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UploadFile {
+    pub name: String,
+    pub length: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MultipartPart {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<String>,
+    #[serde(flatten)]
+    pub value: MultipartValue,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MultipartValue {
+    Text {
+        text: String,
+    },
+    File {
+        file: UploadFile,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        filename: Option<String>,
+    },
 }
 
 /// Authentication is currently session-only. It is intentionally excluded from

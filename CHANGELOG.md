@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Streamed binary, file, and multipart uploads:** Added shared `bytes`, `file`, and `multipart` request bodies across Desktop, CLI, and chains with `FASTMAN_UPLOAD_DIR` / `FASTMAN_UPLOAD_ORIGIN` approval, 64 KiB chunked streaming, and framing/metadata checks.
 - **CLI workflow validation and machine-readable reports:** Added `fastman-cli chain validate`, `--timeout-ms`, Ctrl-C cancellation, schema-versioned `--json` reports, and atomic `--report <new-file>` output.
 - **Desktop chain debugger:** Added pause/resume at step boundaries, queued and cancelled states, capture types, opt-in in-memory response excerpts, and editor validation/duplication.
 - **Deterministic response assertions:** Added status ranges, header presence, JSON Pointer existence/type/numeric/substring checks, body-size checks, per-step `continue_on_failure` without publishing failed captures, and `chain run --fail-on-http-error` (exit code 4).
