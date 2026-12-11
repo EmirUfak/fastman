@@ -70,7 +70,7 @@ Reports from Linux and macOS builds are welcome. Please open an issue with your 
 
 ### CLI
 
-The CLI works only with the default workspace. From a source checkout, run:
+The CLI uses the default workspace unless you pass `--workspace <id>` to a chain command. From a source checkout, run:
 
 ```sh
 cargo run -p fastman-cli -- --help
@@ -78,10 +78,21 @@ cargo run -p fastman-cli -- list
 cargo run -p fastman-cli -- import-collection ./my_collection.json
 cargo run -p fastman-cli -- send [--raw] [--env <name-or-id>] <project-uuid> <request-uuid>
 cargo run -p fastman-cli -- chain list --project <project-uuid> [--json]
-cargo run -p fastman-cli -- chain run --project <project-uuid> --chain <chain-uuid> --origin <https://api.example.com> [--env <name-or-id>] [--fail-on-http-error] [--json]
+cargo run -p fastman-cli -- chain validate --project <project-uuid> --chain <chain-uuid> --origin <https://api.example.com> [--env <name-or-id>] [--json]
+cargo run -p fastman-cli -- chain run --project <project-uuid> --chain <chain-uuid> --origin <https://api.example.com> [--env <name-or-id>] [--timeout-ms <ms>] [--fail-on-http-error] [--report <new-file>] [--json]
 ```
 
-For CI, `--fail-on-http-error` makes HTTP 4xx/5xx fail the step and return exit code `4` unless a status assertion expects that code and the other checks pass. Steps marked `always_run` can still run after a failure.
+`chain validate` runs the same preflight as `chain run` without sending requests. Both commands can select a saved environment by name or ID and resolve secrets through existing OS-store and process-environment references. They do not prompt for input. The whole-run timeout defaults to 300,000 ms; `--timeout-ms` accepts 0 through 300,000, with 0 expiring immediately. Saved per-request timeouts still apply.
+
+`chain run --json` writes one JSON result to stdout. Schema version 1 has `schema_version`, `outcome` (`passed`, `failed`, or `cancelled`), `exit_code`, and `steps` in definition order. Each step contains its zero-based index, state, elapsed milliseconds, failure category, and any redacted check details and response metadata. A successful validation uses outcome `valid` and an empty step array. Configuration errors include an `error` field and an empty step array. Use `--report <new-file>` to atomically save the run result after execution; the destination must not already exist. Reports omit raw URLs, bodies, cookies, and secret values.
+
+Exit codes: `0` passed; `2` configuration or policy; `3` transport, timeout, or cancellation; `4` assertion or HTTP status policy; `5` capture or missing dependency. The first step failure determines the exit code. Ctrl-C cancels the active request and skips later steps, including cleanup, without undoing effects on the server. `--fail-on-http-error` reports `http_status_policy` for HTTP 4xx/5xx when no explicit status assertion is present.
+
+For a CI smoke check against a localhost fixture with fake secrets, run:
+
+```sh
+cargo test --locked -p fastman-cli --test cli chain_exit_codes_environment_and_redacted_summaries
+```
 
 Chain checks support status equality and ranges, header presence and equality, JSON Pointer equality, existence, type, numeric comparisons and case-sensitive string containment, plus maximum response time (ms) and body size (bytes). A truncated body cannot pass a size check. CLI JSON reports list failed checks by zero-based rule index and reason without including expected or actual values.
 
@@ -105,7 +116,7 @@ Each project is a JSON file (`schema_version = 1`) in the OS local data director
 | Explorer | Virtualized nested folders, search, context menus, drag-and-drop | — |
 | Request editor | Method, URL with `{{var}}` and `:path` highlighting, query params, path variables, headers, auth, body (JSON validation and formatting), timeout, per-request TLS verification opt-out | — |
 | Request execution | Async, cancellable; same-origin redirects only (max 10); 100–300,000 ms timeout; 2 MiB response cap | `send` |
-| Request chains | Visual horizontal flow canvas, auto-linked JSON inputs, status/header/JSON/latency checks, cookie isolation, `always_run` cleanup steps | `chain list`, `chain run` (with `--json` and exit codes) |
+| Request chains | Visual horizontal flow canvas, auto-linked JSON inputs, status/header/JSON/latency checks, cookie isolation, `always_run` cleanup steps | `chain list`, `chain validate`, `chain run` (with `--json` and exit codes) |
 | Response viewer | Status, TTFB/download/total timing, size, final URL, searchable pretty or raw body, headers, cookies, persistent panel placement | Status, TTFB/download/total timing, escaped text output |
 | Command palette | `Ctrl+K` / `Cmd+K` fuzzy search across requests, folders, projects, workspaces, environments, and actions | — |
 | Collection v2.1 JSON import (subset) | Yes | `import-collection` |

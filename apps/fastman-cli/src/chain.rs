@@ -1,20 +1,24 @@
 use anyhow::{Context, Result, bail};
 use fastman_core::{
     ChainFailure, ChainRunOptions, ChainStepOutcome, OsSecretStore, ProjectStore,
-    run_chain_with_report, security::sanitize_terminal_line,
+    run_chain_with_report, security::sanitize_terminal_line, validate_chain_run,
 };
 use serde_json::json;
-use std::future::pending;
+use std::io::Write;
+use std::path::Path;
 use std::time::Duration;
 
 pub(super) async fn run(mut args: impl Iterator<Item = String>) -> Result<i32> {
-    match args.next().as_deref() {
+    let validate = match args.next().as_deref() {
         Some("list") => return list(args),
-        Some("run") => {}
-        _ => bail!("Expected `chain list` or `chain run` (see --help)"),
-    }
+        Some("run") => false,
+        Some("validate") => true,
+        _ => bail!("Expected `chain list`, `chain validate`, or `chain run` (see --help)"),
+    };
     let (mut project, mut chain, mut origin, mut environment, mut workspace) =
         (None, None, None, None, None);
+    let mut timeout_ms = None;
+    let mut report_path = None;
     let mut trusted_origins = Vec::new();
     let mut json_output = false;
     let mut fail_on_http_error = false;
@@ -25,6 +29,8 @@ pub(super) async fn run(mut args: impl Iterator<Item = String>) -> Result<i32> {
             "--origin" => &mut origin,
             "--env" => &mut environment,
             "--workspace" => &mut workspace,
+            "--timeout-ms" if !validate => &mut timeout_ms,
+            "--report" if !validate => &mut report_path,
             "--trust-origin" => {
                 trusted_origins.push(flag_value(&mut args)?);
                 continue;
@@ -33,7 +39,7 @@ pub(super) async fn run(mut args: impl Iterator<Item = String>) -> Result<i32> {
                 json_output = true;
                 continue;
             }
-            "--fail-on-http-error" if !fail_on_http_error => {
+            "--fail-on-http-error" if !validate && !fail_on_http_error => {
                 fail_on_http_error = true;
                 continue;
             }
@@ -47,6 +53,28 @@ pub(super) async fn run(mut args: impl Iterator<Item = String>) -> Result<i32> {
     let project_id = project.context("Missing --project")?;
     let chain_id = chain.context("Missing --chain")?;
     let origin = origin.context("Missing --origin")?;
+    let timeout_ms = timeout_ms
+        .as_deref()
+        .unwrap_or("300000")
+        .parse::<u64>()
+        .ok()
+        .filter(|value| *value <= 300_000)
+        .context("--timeout-ms must be an integer from 0 to 300000")?;
+    let report_file = report_path
+        .as_deref()
+        .map(|path| {
+            let path = Path::new(path);
+            if path.symlink_metadata().is_ok() {
+                bail!("Report path already exists");
+            }
+            let parent = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty());
+            tempfile::NamedTempFile::new_in(parent.unwrap_or(Path::new(".")))
+                .map(|file| (file, path))
+                .map_err(|_| anyhow::anyhow!("Could not create report file"))
+        })
+        .transpose()?;
     let project = ProjectStore::system_default()
         .and_then(|store| store.for_workspace(workspace.as_deref().unwrap_or("default")))
         .and_then(|store| store.load(&project_id))
@@ -57,19 +85,30 @@ pub(super) async fn run(mut args: impl Iterator<Item = String>) -> Result<i32> {
         .transpose()
         .map_err(|_| anyhow::anyhow!("Environment not found or ambiguous"))?
         .map(|env| env.id.as_str());
-    let reports = run_chain_with_report(
-        &project,
-        &chain_id,
-        env_id,
-        &OsSecretStore::default(),
-        ChainRunOptions {
-            primary_origin: &origin,
-            trusted_origins: &trusted_origins,
-            timeout: Duration::from_secs(300),
-            fail_on_http_error,
-        },
-        pending(),
-    )
+    let options = ChainRunOptions {
+        primary_origin: &origin,
+        trusted_origins: &trusted_origins,
+        timeout: Duration::from_millis(timeout_ms),
+        fail_on_http_error,
+    };
+    let secrets = OsSecretStore::default();
+    if validate {
+        validate_chain_run(&project, &chain_id, env_id, &secrets, &options)?;
+        if json_output {
+            println!(
+                "{}",
+                json!({ "schema_version": 1, "exit_code": 0, "outcome": "valid", "steps": [] })
+            );
+        } else {
+            println!("Chain validation passed");
+        }
+        return Ok(0);
+    }
+    let reports = run_chain_with_report(&project, &chain_id, env_id, &secrets, options, async {
+        if tokio::signal::ctrl_c().await.is_err() {
+            eprintln!("Could not listen for Ctrl-C");
+        }
+    })
     .await?;
     let mut exit_code = 0;
     let mut steps = Vec::new();
@@ -97,13 +136,14 @@ pub(super) async fn run(mut args: impl Iterator<Item = String>) -> Result<i32> {
             ChainStepOutcome::CheckFailed(error) => Some(error.to_string()),
             _ => None,
         };
-        if json_output {
+        if json_output || report_file.is_some() {
             steps.push(json!({
                 "index": index, "state": state, "failure": report.failure,
                 "elapsed_ms": report.elapsed.as_millis(), "response": report.response, "detail": detail,
                 "assertion_failures": report.assertion_failures,
             }));
-        } else {
+        }
+        if !json_output {
             print!(
                 "Step {}: {state} · {} ms",
                 index + 1,
@@ -127,8 +167,30 @@ pub(super) async fn run(mut args: impl Iterator<Item = String>) -> Result<i32> {
             }
         }
     }
-    if json_output {
-        println!("{}", json!({ "exit_code": exit_code, "steps": steps }));
+    if json_output || report_file.is_some() {
+        let outcome = if reports
+            .iter()
+            .any(|step| step.failure == Some(ChainFailure::Cancelled))
+        {
+            "cancelled"
+        } else if exit_code == 0 {
+            "passed"
+        } else {
+            "failed"
+        };
+        let report = json!({
+            "schema_version": 1, "exit_code": exit_code, "outcome": outcome, "steps": steps,
+        });
+        if let Some((mut file, path)) = report_file {
+            writeln!(file, "{report}")
+                .and_then(|()| file.as_file().sync_all())
+                .map_err(|_| anyhow::anyhow!("Could not write report file"))?;
+            file.persist_noclobber(path)
+                .map_err(|_| anyhow::anyhow!("Could not publish report file"))?;
+        }
+        if json_output {
+            println!("{report}");
+        }
     }
     Ok(exit_code)
 }

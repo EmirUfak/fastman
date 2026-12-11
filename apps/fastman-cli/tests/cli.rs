@@ -112,6 +112,10 @@ fn chain_exit_codes_environment_and_redacted_summaries() {
         capturing.clone(),
     ]);
     store.save(&project).unwrap();
+    let file = store.root().join(&project.id).join("project.json");
+    let saved = fs::read(&file).unwrap();
+    #[cfg(unix)]
+    let (in_flight, connected) = std::sync::mpsc::channel();
     let server = std::thread::spawn(move || {
         listener.set_nonblocking(true).unwrap();
         for status in [
@@ -126,6 +130,8 @@ fn chain_exit_codes_environment_and_redacted_summaries() {
             Some("200 OK"),
             Some("200 OK"),
             None,
+            #[cfg(unix)]
+            Some("interrupt"),
         ] {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             let mut stream = loop {
@@ -154,18 +160,25 @@ fn chain_exit_codes_environment_and_redacted_summaries() {
             let request = String::from_utf8(request).unwrap();
             assert!(request.starts_with("GET /staging HTTP/"));
             assert!(request.contains(&format!("x-api-key: {secret}\r\n")));
+            #[cfg(unix)]
+            if status == Some("interrupt") {
+                in_flight.send(()).unwrap();
+                assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+                break;
+            }
             if let Some(status) = status {
                 write!(stream, "HTTP/1.1 {status}\r\nConnection: close\r\nSet-Cookie: token={secret}\r\nContent-Length: {}\r\n\r\n{secret}", secret.len()).unwrap();
             }
         }
     });
-    let run = |chain_id: &str, env: &str, additional: &[&str]| {
-        let output = Command::new(env!("CARGO_BIN_EXE_fastman-cli"))
+    let command = |action: &str, chain_id: &str, env: &str, origin: &str| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_fastman-cli"));
+        command
             .env("FASTMAN_HOME", home.path())
             .env("FASTMAN_TEST_CHAIN_KEY", secret)
             .args([
                 "chain",
-                "run",
+                action,
                 "--workspace",
                 &workspace.id,
                 "--project",
@@ -173,10 +186,14 @@ fn chain_exit_codes_environment_and_redacted_summaries() {
                 "--chain",
                 chain_id,
                 "--origin",
-                &origin,
+                origin,
                 "--env",
                 env,
-            ])
+            ]);
+        command
+    };
+    let run = |chain_id: &str, env: &str, additional: &[&str]| {
+        let output = command("run", chain_id, env, &origin)
             .args(additional)
             .output()
             .unwrap();
@@ -186,6 +203,26 @@ fn chain_exit_codes_environment_and_redacted_summaries() {
         assert!(!String::from_utf8_lossy(&output.stderr).contains("expected-assertion-canary"));
         output
     };
+    let validation = command("validate", &passing.id, "staging", &origin)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(validation.status.code(), Some(0));
+    let report: serde_json::Value = serde_json::from_slice(&validation.stdout).unwrap();
+    assert_eq!(report["outcome"], "valid");
+    assert_eq!(report["steps"], serde_json::json!([]));
+    assert_eq!(
+        command("validate", &passing.id, "staging", "http://example.invalid")
+            .output()
+            .unwrap()
+            .status
+            .code(),
+        Some(2)
+    );
+    let timed_out = run(&passing.id, "staging", &["--timeout-ms", "0", "--json"]);
+    assert_eq!(timed_out.status.code(), Some(3));
+    let report: serde_json::Value = serde_json::from_slice(&timed_out.stdout).unwrap();
+    assert_eq!(report["steps"][0]["failure"], "run_timeout");
     let strict = "--fail-on-http-error";
     let passed = run(&passing.id, "staging", &[strict]);
     assert_eq!(passed.status.code(), Some(0));
@@ -193,9 +230,25 @@ fn chain_exit_codes_environment_and_redacted_summaries() {
     let legacy = run(&passing.id, "staging", &[]);
     assert_eq!(legacy.status.code(), Some(0));
     assert!(String::from_utf8_lossy(&legacy.stdout).contains("HTTP 500"));
-    let failed = run(&cleanup_chain.id, "staging", &[strict, "--json"]);
+    let report_file = home.path().join("chain-report.json");
+    let report_path = report_file.to_str().unwrap();
+    let failed = run(
+        &cleanup_chain.id,
+        "staging",
+        &[strict, "--json", "--report", report_path],
+    );
+    assert_eq!(fs::read(&report_file).unwrap(), failed.stdout);
+    assert_eq!(
+        run(&cleanup_chain.id, "staging", &["--report", report_path])
+            .status
+            .code(),
+        Some(2)
+    );
+    assert_eq!(fs::read(&report_file).unwrap(), failed.stdout);
     assert_eq!(failed.status.code(), Some(4));
     let report: serde_json::Value = serde_json::from_slice(&failed.stdout).unwrap();
+    assert_eq!(report["schema_version"], 1);
+    assert_eq!(report["outcome"], "failed");
     assert_eq!(report["exit_code"], 4);
     assert_eq!(report["steps"][0]["state"], "failed");
     assert_eq!(report["steps"][0]["failure"], "http_status_policy");
@@ -232,9 +285,37 @@ fn chain_exit_codes_environment_and_redacted_summaries() {
     assert_eq!(report["steps"][3]["state"], "passed");
     assert_eq!(run(&passing.id, "staging", &[]).status.code(), Some(3));
     assert_eq!(run(&passing.id, "missing", &[]).status.code(), Some(2));
+    #[cfg(unix)]
+    {
+        let child = command("run", &cleanup_chain.id, "staging", &origin)
+            .arg("--json")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        connected
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert!(
+            Command::new("kill")
+                .args(["-s", "INT", &child.id().to_string()])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(3));
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["outcome"], "cancelled");
+        assert_eq!(report["steps"][0]["failure"], "cancelled");
+        assert_eq!(report["steps"][1]["state"], "skipped");
+        assert_eq!(report["steps"][2]["state"], "skipped");
+        assert!(!String::from_utf8_lossy(&output.stdout).contains(secret));
+        assert!(!String::from_utf8_lossy(&output.stderr).contains(secret));
+    }
     server.join().unwrap();
 
-    let file = store.root().join(&project.id).join("project.json");
+    assert_eq!(fs::read(&file).unwrap(), saved);
     assert!(!fs::read_to_string(&file).unwrap().contains(secret));
     let mut broken = project.clone();
     broken.chains[0].steps[0].request_id = "missing".into();

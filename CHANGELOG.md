@@ -8,11 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- Desktop chain debugger adds pause/resume at step boundaries, queued and cancelled states, capture types, and opt-in in-memory response excerpts.
-- Desktop chains can be validated and duplicated from the editor.
-- Chain checks now support status ranges, header presence, and JSON Pointer existence, type, numeric comparisons, and string containment, plus response body size limits.
-- Chain steps can continue on failure without publishing captures. Desktop and CLI reports show all failed checks.
-- `chain run --fail-on-http-error` reports unexpected HTTP 4xx/5xx as `http_status_policy` and exits with code 4.
+- **CLI workflow validation and machine-readable reports:** Added `fastman-cli chain validate`, `--timeout-ms`, Ctrl-C cancellation, schema-versioned `--json` reports, and atomic `--report <new-file>` output.
+- **Desktop chain debugger:** Added pause/resume at step boundaries, queued and cancelled states, capture types, opt-in in-memory response excerpts, and editor validation/duplication.
+- **Deterministic response assertions:** Added status ranges, header presence, JSON Pointer existence/type/numeric/substring checks, body-size checks, per-step `continue_on_failure` without publishing failed captures, and `chain run --fail-on-http-error` (exit code 4).
 
 ### Fixed
 - Responses of exactly 2 MiB are no longer reported as truncated.

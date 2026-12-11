@@ -333,23 +333,32 @@ pub async fn run_chain_observed(
     .await
 }
 
-/// The before-step hook runs only for runnable steps. Waiting in the hook is
-/// interruptible and counts against the run deadline, but not the step time.
-pub async fn run_chain_controlled<BeforeStep: Future<Output = ()>>(
+/// Run the same preflight as execution, without sending requests.
+pub fn validate_chain_run(
     project: &Project,
     chain_id: &str,
     env_id: Option<&str>,
     secret_store: &dyn SecretStore,
-    options: ChainRunOptions<'_>,
-    cancel: impl Future<Output = ()>,
-    (mut before_step, mut progress): (
-        impl FnMut(usize) -> BeforeStep,
-        impl FnMut(&ChainStepReport, Option<&crate::HttpResponse>),
-    ),
-) -> Result<Vec<ChainStepReport>, ChainExecutionError> {
-    let deadline = Instant::now() + options.timeout.min(MAX_RUN_TIME);
-    let deadline_timer = sleep_until(deadline);
-    tokio::pin!(cancel, deadline_timer);
+    options: &ChainRunOptions<'_>,
+) -> Result<(), ChainExecutionError> {
+    prepare_chain(project, chain_id, env_id, secret_store, options).map(|_| ())
+}
+
+struct PreparedChain<'a> {
+    chain: &'a RequestChain,
+    context: ChainRunContext,
+    sources: BTreeSet<(String, String)>,
+    engine: HttpEngine,
+    plan: Vec<(ChainStep, crate::ApiRequest, Option<String>)>,
+}
+
+fn prepare_chain<'a>(
+    project: &'a Project,
+    chain_id: &str,
+    env_id: Option<&str>,
+    secret_store: &dyn SecretStore,
+    options: &ChainRunOptions<'_>,
+) -> Result<PreparedChain<'a>, ChainExecutionError> {
     let mut matches = project.chains.iter().filter(|chain| chain.id == chain_id);
     let chain = matches.next().ok_or(ChainExecutionError::UnknownChain)?;
     if matches.next().is_some() {
@@ -446,7 +455,39 @@ pub async fn run_chain_controlled<BeforeStep: Future<Output = ()>>(
             Some(url.origin().ascii_serialization()),
         ));
     }
-    drop(available);
+    Ok(PreparedChain {
+        chain,
+        context,
+        sources,
+        engine,
+        plan,
+    })
+}
+
+/// The before-step hook runs only for runnable steps. Waiting in the hook is
+/// interruptible and counts against the run deadline, but not the step time.
+pub async fn run_chain_controlled<BeforeStep: Future<Output = ()>>(
+    project: &Project,
+    chain_id: &str,
+    env_id: Option<&str>,
+    secret_store: &dyn SecretStore,
+    options: ChainRunOptions<'_>,
+    cancel: impl Future<Output = ()>,
+    (mut before_step, mut progress): (
+        impl FnMut(usize) -> BeforeStep,
+        impl FnMut(&ChainStepReport, Option<&crate::HttpResponse>),
+    ),
+) -> Result<Vec<ChainStepReport>, ChainExecutionError> {
+    let deadline = Instant::now() + options.timeout.min(MAX_RUN_TIME);
+    let deadline_timer = sleep_until(deadline);
+    tokio::pin!(cancel, deadline_timer);
+    let PreparedChain {
+        chain,
+        mut context,
+        sources,
+        engine,
+        plan,
+    } = prepare_chain(project, chain_id, env_id, secret_store, &options)?;
 
     let mut stopped = false;
     let mut aborted = false;
