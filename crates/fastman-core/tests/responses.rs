@@ -185,12 +185,14 @@ async fn cancelled_or_racing_download_never_replaces_destination() {
         let directory = tempfile::tempdir().unwrap();
         let destination = directory.path().join("response");
         let (finish, wait) = tokio::sync::oneshot::channel();
+        let (response_started, response_started_rx) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(async move {
             let mut connection = accept(listener).await;
             connection
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nabc")
                 .await
                 .unwrap();
+            response_started.send(()).unwrap();
             if wait.await.is_ok() {
                 connection.write_all(b"d").await.unwrap();
             }
@@ -202,14 +204,14 @@ async fn cancelled_or_racing_download_never_replaces_destination() {
                 .download(&request, &ResolvedVariables::default(), &path)
                 .await
         });
+        tokio::time::timeout(Duration::from_secs(5), response_started_rx)
+            .await
+            .unwrap()
+            .unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                let has_partial_bytes = directory
-                    .path()
-                    .read_dir()
-                    .unwrap()
-                    .any(|entry| entry.unwrap().metadata().unwrap().len() > 0);
-                if has_partial_bytes {
+                let has_temp_file = directory.path().read_dir().unwrap().next().is_some();
+                if has_temp_file {
                     break;
                 }
                 tokio::task::yield_now().await;
