@@ -1,6 +1,6 @@
 use crate::workspace::WorkspaceView;
 use fastman_core::{
-    ApiRequest, Auth, curl, import,
+    ApiRequest, Auth, curl, export, import, openapi,
     security::{
         SanitizeSummary, SensitiveFieldFinding, collect_sensitive_request_findings,
         sanitize_request_credentials, summarize_sensitive_findings,
@@ -19,7 +19,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::cell::Cell;
 
-enum PendingSensitiveImport {
+enum PendingImport {
     Collection(import::ImportReport),
     Curl(curl::CurlParseReport, Vec<SensitiveFieldFinding>),
 }
@@ -35,13 +35,69 @@ fn render_unsupported_curl_flags_alert(id: &'static str, flags: &[String]) -> Al
     .title("Unsupported cURL Flags")
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ImportMode {
+    Postman,
+    Curl,
+    OpenApi,
+}
+
+impl ImportMode {
+    fn from_index(idx: usize) -> Self {
+        match idx {
+            0 => Self::Postman,
+            1 => Self::Curl,
+            _ => Self::OpenApi,
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            Self::Postman => 0,
+            Self::Curl => 1,
+            Self::OpenApi => 2,
+        }
+    }
+
+    fn placeholder(self) -> &'static str {
+        match self {
+            Self::Postman => "Paste Postman Collection v2.0 or v2.1 JSON…",
+            Self::Curl => "Paste a cURL command…",
+            Self::OpenApi => "Paste OpenAPI 3.0 or 3.1 JSON or YAML…",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SensitiveChoice {
+    Sanitize,
+    KeepPlaintext,
+}
+
+impl SensitiveChoice {
+    fn from_index(idx: usize) -> Self {
+        if idx == 0 {
+            Self::Sanitize
+        } else {
+            Self::KeepPlaintext
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            Self::Sanitize => 0,
+            Self::KeepPlaintext => 1,
+        }
+    }
+}
+
 fn render_sensitive_choice_panel<V: 'static>(
     id_prefix: &'static str,
     source_label: &str,
     count: usize,
     summary: &str,
-    choice: usize,
-    on_select: impl Fn(&mut V, usize, &mut Context<V>) + 'static,
+    choice: SensitiveChoice,
+    on_select: impl Fn(&mut V, SensitiveChoice, &mut Context<V>) + 'static,
     cx: &mut Context<V>,
 ) -> Div {
     div()
@@ -61,9 +117,9 @@ fn render_sensitive_choice_panel<V: 'static>(
             TabBar::new(format!("{id_prefix}-choice"))
                 .segmented()
                 .small()
-                .selected_index(choice)
+                .selected_index(choice.index())
                 .on_click(cx.listener(move |view, idx, _, cx| {
-                    on_select(view, *idx, cx);
+                    on_select(view, SensitiveChoice::from_index(*idx), cx);
                 }))
                 .child(Tab::new().label("Move / Strip Secrets (Safe)"))
                 .child(Tab::new().label("Keep in Plaintext JSON")),
@@ -72,10 +128,13 @@ fn render_sensitive_choice_panel<V: 'static>(
             div()
                 .text_size(px(12.))
                 .text_color(cx.theme().muted_foreground)
-                .child(if choice == 0 {
-                    "Recognized Bearer, Basic, and API key fields move to session-only Auth (not saved to disk); remaining cookies/custom secrets are stripped."
-                } else {
-                    "All imported headers, query params, and URLs will be saved in plaintext to project.json."
+                .child(match choice {
+                    SensitiveChoice::Sanitize => {
+                        "Recognized Bearer, Basic, and API key fields move to session-only Auth (not saved to disk); remaining cookies/custom secrets are stripped."
+                    }
+                    SensitiveChoice::KeepPlaintext => {
+                        "All imported headers, query params, and URLs will be saved in plaintext to project.json."
+                    }
                 }),
         )
 }
@@ -85,7 +144,7 @@ pub(super) struct CurlImportConfirmView {
     pub(super) replace_summary: Option<String>,
     pub(super) findings_count: usize,
     findings_summary: String,
-    choice: usize,
+    choice: SensitiveChoice,
 }
 
 impl Render for CurlImportConfirmView {
@@ -110,8 +169,8 @@ impl Render for CurlImportConfirmView {
                 self.findings_count,
                 &self.findings_summary,
                 self.choice,
-                |view, idx, cx| {
-                    view.choice = idx;
+                |view, choice, cx| {
+                    view.choice = choice;
                     cx.notify();
                 },
                 cx,
@@ -122,11 +181,20 @@ impl Render for CurlImportConfirmView {
 }
 
 struct ImportDialogView {
-    mode: usize,
+    mode: ImportMode,
     input: Entity<TextareaState>,
     error: Option<String>,
-    pending_sensitive: Option<PendingSensitiveImport>,
-    sensitive_choice: usize,
+    pending: Option<PendingImport>,
+    sensitive_choice: SensitiveChoice,
+}
+
+fn format_warnings(warnings: &[String]) -> impl IntoElement {
+    let shown = warnings.len().min(20);
+    let mut text = warnings[..shown].join("\n");
+    if shown < warnings.len() {
+        text.push_str(&format!("\n… {} more warning(s)", warnings.len() - shown));
+    }
+    Alert::warning("format-warnings", text).title(format!("{} warning(s)", warnings.len()))
 }
 
 impl ImportDialogView {
@@ -134,40 +202,81 @@ impl ImportDialogView {
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .rows(10)
-                .placeholder("Paste Collection v2.1 JSON...")
+                .placeholder(ImportMode::Postman.placeholder())
         });
         Self {
-            mode: 0,
+            mode: ImportMode::Postman,
             input,
             error: None,
-            pending_sensitive: None,
-            sensitive_choice: 0,
+            pending: None,
+            sensitive_choice: SensitiveChoice::Sanitize,
         }
+    }
+
+    fn preview_project(&mut self, raw: &str) -> anyhow::Result<()> {
+        let report = match self.mode {
+            ImportMode::Postman => import::postman(raw)?,
+            ImportMode::OpenApi => openapi::import(raw)?,
+            ImportMode::Curl => unreachable!("cURL uses direct import path"),
+        };
+        self.sensitive_choice = SensitiveChoice::Sanitize;
+        self.pending = Some(PendingImport::Collection(report));
+        Ok(())
     }
 }
 
 impl Render for ImportDialogView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if let Some(pending) = &self.pending_sensitive {
+        if let Some(pending) = &self.pending {
             match pending {
-                PendingSensitiveImport::Collection(report) => {
-                    return render_sensitive_choice_panel(
-                        "sensitive-import",
-                        "This collection",
-                        report.sensitive_fields.len(),
-                        &summarize_sensitive_findings(&report.sensitive_fields),
-                        self.sensitive_choice,
-                        |view, idx, cx| {
-                            view.sensitive_choice = idx;
-                            cx.notify();
-                        },
-                        cx,
-                    )
-                    .when_some(self.error.as_ref(), |el, err| {
-                        el.child(Alert::error("import-error", err.clone()).title("Import failed"))
-                    });
+                PendingImport::Collection(report) => {
+                    return div()
+                        .id("format-import-preview")
+                        .max_h(px(390.))
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .child(format!(
+                            "{} — {} request(s)",
+                            report.project.name, report.requests_imported
+                        ))
+                        .when(self.mode == ImportMode::OpenApi, |el| {
+                            let requests = &report.project.collections[0].requests;
+                            el.children(requests.iter().take(10).map(|request| {
+                                div()
+                                    .truncate()
+                                    .child(format!("{} — {}", request.name, request.url))
+                            }))
+                            .when(requests.len() > 10, |el| {
+                                el.child(format!("… {} more request(s)", requests.len() - 10))
+                            })
+                        })
+                        .when(!report.warnings.is_empty(), |el| {
+                            el.child(format_warnings(&report.warnings))
+                        })
+                        .when(!report.sensitive_fields.is_empty(), |el| {
+                            el.child(render_sensitive_choice_panel(
+                                "sensitive-import",
+                                "This collection",
+                                report.sensitive_fields.len(),
+                                &summarize_sensitive_findings(&report.sensitive_fields),
+                                self.sensitive_choice,
+                                |view, choice, cx| {
+                                    view.sensitive_choice = choice;
+                                    cx.notify();
+                                },
+                                cx,
+                            ))
+                        })
+                        .when_some(self.error.as_ref(), |el, err| {
+                            el.child(
+                                Alert::error("import-error", err.clone()).title("Import failed"),
+                            )
+                        })
+                        .into_any_element();
                 }
-                PendingSensitiveImport::Curl(report, findings) => {
+                PendingImport::Curl(report, findings) => {
                     return div()
                         .flex()
                         .flex_col()
@@ -185,8 +294,8 @@ impl Render for ImportDialogView {
                                 findings.len(),
                                 &summarize_sensitive_findings(findings),
                                 self.sensitive_choice,
-                                |view, idx, cx| {
-                                    view.sensitive_choice = idx;
+                                |view, choice, cx| {
+                                    view.sensitive_choice = choice;
                                     cx.notify();
                                 },
                                 cx,
@@ -196,16 +305,12 @@ impl Render for ImportDialogView {
                             el.child(
                                 Alert::error("import-error", err.clone()).title("Import failed"),
                             )
-                        });
+                        })
+                        .into_any_element();
                 }
             }
         }
 
-        let placeholder = if self.mode == 0 {
-            "Paste Collection v2.1 JSON..."
-        } else {
-            "Paste a cURL command..."
-        };
         div()
             .flex()
             .flex_col()
@@ -214,34 +319,28 @@ impl Render for ImportDialogView {
                 TabBar::new("import-mode")
                     .segmented()
                     .small()
-                    .selected_index(self.mode)
+                    .selected_index(self.mode.index())
                     .on_click(cx.listener(|view, idx, window, cx| {
-                        view.mode = *idx;
+                        let mode = ImportMode::from_index(*idx);
+                        view.mode = mode;
                         view.error = None;
                         view.input.update(cx, |state, cx| {
-                            state.set_placeholder(
-                                if *idx == 0 {
-                                    "Paste Collection v2.1 JSON..."
-                                } else {
-                                    "Paste a cURL command..."
-                                },
-                                window,
-                                cx,
-                            );
+                            state.set_placeholder(mode.placeholder(), window, cx);
                         });
                         cx.notify();
                     }))
-                    .child(Tab::new().label("Collection v2.1 JSON"))
-                    .child(Tab::new().label("cURL Command")),
+                    .child(Tab::new().label("Postman Collection"))
+                    .child(Tab::new().label("cURL Command"))
+                    .child(Tab::new().label("OpenAPI")),
             )
             .child(
                 div()
                     .text_size(px(12.))
                     .text_color(cx.theme().muted_foreground)
-                    .child(if self.mode == 0 {
-                        "Creates a new local project from the collection. Scripts stay inert; sensitive headers prompt before saving."
-                    } else {
-                        "Imports method, URL, query params, headers, auth, and body. Sensitive headers prompt before saving."
+                    .child(match self.mode {
+                        ImportMode::Postman => "Preview a Postman collection before saving it as a new local project.",
+                        ImportMode::Curl => "Imports method, URL, query params, headers, auth, and body. Sensitive headers prompt before saving.",
+                        ImportMode::OpenApi => "Preview HTTP operations from OpenAPI JSON or YAML. Import uses local references only.",
                     }),
             )
             .child(
@@ -249,11 +348,11 @@ impl Render for ImportDialogView {
                     .h(px(210.))
                     .font_family(cx.theme().mono_font_family.clone())
                     .text_size(px(12.))
-                    .aria_label(placeholder),
+                    .aria_label(self.mode.placeholder()),
             )
             .when_some(self.error.as_ref(), |el, err| {
                 el.child(Alert::error("import-error", err.clone()).title("Import failed"))
-            })
+            }).into_any_element()
     }
 }
 
@@ -394,7 +493,8 @@ impl WorkspaceView {
                 state.report.unsupported_flags.clone(),
             )
         };
-        let summary = (has_findings && choice == 0).then(|| sanitize_request_credentials(&mut req));
+        let summary = (has_findings && choice == SensitiveChoice::Sanitize)
+            .then(|| sanitize_request_credentials(&mut req));
         let notice = Self::format_curl_notice(
             "Parsed cURL into request",
             &req,
@@ -458,7 +558,7 @@ impl WorkspaceView {
             replace_summary,
             findings_count: findings.len(),
             findings_summary: summarize_sensitive_findings(&findings),
-            choice: 0,
+            choice: SensitiveChoice::Sanitize,
         });
         self.active_curl_confirm = Some(confirm_view.downgrade());
         let weak_workspace = cx.weak_entity();
@@ -628,12 +728,39 @@ impl WorkspaceView {
         });
     }
 
+    pub(super) fn copy_postman_collection(
+        &mut self,
+        collection_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match export::postman(self.current(), collection_id) {
+            Ok(report) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(report.json));
+                self.set_status("Copied Postman v2.1 collection JSON", false, cx);
+                if !report.warnings.is_empty() {
+                    window.open_dialog(cx, move |dialog, _, _| {
+                        dialog
+                            .title("Postman Export Warnings")
+                            .w(px(580.))
+                            .child(format_warnings(&report.warnings))
+                    });
+                }
+            }
+            Err(error) => self.set_status(format!("Cannot export collection: {error:#}"), true, cx),
+        }
+    }
+
     fn finalize_collection_import(
         &mut self,
         report: import::ImportReport,
-        sanitized_summary: Option<SanitizeSummary>,
+        choice: SensitiveChoice,
         cx: &mut Context<Self>,
     ) {
+        let mut report = report;
+        let sanitized_summary = (choice == SensitiveChoice::Sanitize
+            && !report.sensitive_fields.is_empty())
+        .then(|| report.sanitize_credentials());
         let count = report.requests_imported;
         let warnings = report.warnings.len();
         let project_name = report.project.name.clone();
@@ -641,7 +768,10 @@ impl WorkspaceView {
         let expected_root = store.root().to_path_buf();
         let project = report.project;
         self.set_status(format!("Importing '{project_name}'…"), false, cx);
-        let rx = self.persistence.submit_save(store, project.clone(), 0);
+        let snapshot = project.clone();
+        let rx = self
+            .persistence
+            .submit_io(move || store.save_new(&snapshot));
         self.spawn_io_callback(rx, cx, move |view, outcome, mut window, cx| match outcome {
             Ok(_) => {
                 if view.store.root() == expected_root.as_path()
@@ -705,18 +835,21 @@ impl WorkspaceView {
             }
             let modal_ok = modal_view.clone();
             let weak_ok = weak_workspace.clone();
-            let is_confirm_step = modal_view.read(cx).pending_sensitive.is_some();
+            let is_confirm_step = modal_view.read(cx).pending.is_some();
+            let is_project = modal_view.read(cx).mode != ImportMode::Curl;
             dialog
                 .w(px(580.))
                 .title(if is_confirm_step {
-                    "Confirm cURL / Collection Import"
+                    "Confirm Import"
                 } else {
-                    "Import Collection or cURL"
+                    "Import Postman, OpenAPI, or cURL"
                 })
                 .button_props(
                     DialogButtonProps::default()
                         .ok_text(if is_confirm_step {
                             "Continue Import"
+                        } else if is_project {
+                            "Preview"
                         } else {
                             "Import"
                         })
@@ -725,24 +858,20 @@ impl WorkspaceView {
                 .on_ok(move |_, window, cx| {
                     let pending_step = modal_ok.update(cx, |m, _| {
                         m.error = None;
-                        m.pending_sensitive.take().map(|p| (p, m.sensitive_choice))
+                        m.pending.take().map(|p| (p, m.sensitive_choice))
                     });
                     if let Some((pending, choice)) = pending_step {
                         match pending {
-                            PendingSensitiveImport::Collection(mut report) => {
-                                let sanitized = if choice == 0 {
-                                    Some(report.sanitize_credentials())
-                                } else {
-                                    None
-                                };
+                            PendingImport::Collection(report) => {
                                 let _ = weak_ok.update(cx, |view, cx| {
-                                    view.finalize_collection_import(report, sanitized, cx);
+                                    view.finalize_collection_import(report, choice, cx);
                                 });
                                 return true;
                             }
-                            PendingSensitiveImport::Curl(report, findings) => {
+                            PendingImport::Curl(report, findings) => {
                                 let mut req = report.request;
-                                let summary = (!findings.is_empty() && choice == 0)
+                                let summary = (!findings.is_empty()
+                                    && choice == SensitiveChoice::Sanitize)
                                     .then(|| sanitize_request_credentials(&mut req));
                                 let unsupported = report.unsupported_flags;
                                 let _ = weak_ok.update(cx, |view, cx| {
@@ -765,46 +894,19 @@ impl WorkspaceView {
                     };
                     if raw_text.trim().is_empty() {
                         modal_ok.update(cx, |m, cx| {
-                            m.error = Some("Paste Collection JSON or a cURL command first.".into());
+                            m.error = Some("Paste source text first.".into());
                             cx.notify();
                         });
                         return false;
                     }
-                    if mode == 0 {
-                        if raw_text.len() > import::MAX_IMPORT_BYTES {
-                            modal_ok.update(cx, |m, cx| {
-                                m.error = Some(format!(
-                                    "Collection exceeds maximum size ({} bytes).",
-                                    import::MAX_IMPORT_BYTES
-                                ));
-                                cx.notify();
-                            });
-                            return false;
-                        }
-                        match import::collection_v21(&raw_text) {
-                            Ok(report) if !report.sensitive_fields.is_empty() => {
-                                modal_ok.update(cx, |m, cx| {
-                                    m.sensitive_choice = 0;
-                                    m.pending_sensitive =
-                                        Some(PendingSensitiveImport::Collection(report));
-                                    cx.notify();
-                                });
-                                false
+                    if mode != ImportMode::Curl {
+                        modal_ok.update(cx, |m, cx| {
+                            if let Err(err) = m.preview_project(&raw_text) {
+                                m.error = Some(format!("{err:#}"));
                             }
-                            Ok(report) => {
-                                let _ = weak_ok.update(cx, |view, cx| {
-                                    view.finalize_collection_import(report, None, cx);
-                                });
-                                true
-                            }
-                            Err(err) => {
-                                modal_ok.update(cx, |m, cx| {
-                                    m.error = Some(format!("{err:#}"));
-                                    cx.notify();
-                                });
-                                false
-                            }
-                        }
+                            cx.notify();
+                        });
+                        false
                     } else {
                         if raw_text.len() > curl::MAX_CURL_IMPORT_BYTES {
                             modal_ok.update(cx, |m, cx| {
@@ -822,9 +924,8 @@ impl WorkspaceView {
                                 collect_sensitive_request_findings(&report.request, &mut findings);
                                 if !findings.is_empty() || !report.unsupported_flags.is_empty() {
                                     modal_ok.update(cx, |m, cx| {
-                                        m.sensitive_choice = 0;
-                                        m.pending_sensitive =
-                                            Some(PendingSensitiveImport::Curl(report, findings));
+                                        m.sensitive_choice = SensitiveChoice::Sanitize;
+                                        m.pending = Some(PendingImport::Curl(report, findings));
                                         cx.notify();
                                     });
                                     return false;
@@ -847,5 +948,72 @@ impl WorkspaceView {
                 })
                 .child(modal_view.clone())
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ImportDialogView, ImportMode, PendingImport, SensitiveChoice, WorkspaceView};
+    use fastman_core::{Auth, ProjectStore, import};
+    use gpui_kit::{AppContext, TestAppContext};
+
+    #[test]
+    fn openapi_preview_saves_on_confirmation_and_exports_via_clipboard() {
+        let result = std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                let root = tempfile::tempdir().unwrap();
+                let store = ProjectStore::at(root.path());
+                store.create("Original").unwrap();
+                let mut cx = TestAppContext::single();
+                cx.update(gpui_kit::init);
+                let (window, view) = cx
+                    .update(|cx| {
+                        gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                            cx.new(|cx| WorkspaceView::with_store(store.clone(), window, cx).unwrap())
+                        })
+                    })
+                    .unwrap();
+                let id = cx.update_window(window, |_, window, cx| {
+                    view.update(cx, |view, cx| {
+                        let dialog = cx.new(|cx| ImportDialogView::new(window, cx));
+                        let report = dialog.update(cx, |dialog, _| {
+                            dialog.mode = ImportMode::OpenApi;
+                            assert!(dialog.preview_project(r#"{"openapi":"3.1.0","paths":{"/test":{"$ref":"../file.yaml"}}}"#).is_err());
+                            assert!(dialog.pending.is_none());
+                            dialog.preview_project(include_str!("../../../crates/fastman-core/tests/fixtures/session.openapi.json")).unwrap();
+                            let Some(PendingImport::Collection(report)) = dialog.pending.take() else {
+                                panic!("expected project preview");
+                            };
+                            report
+                        });
+                        assert_eq!(store.list().unwrap().len(), 1);
+                        assert_eq!(report.requests_imported, 1);
+                        let id = report.project.id.clone();
+                        view.finalize_collection_import(report, SensitiveChoice::Sanitize, cx);
+                        id
+                    })
+                }).unwrap();
+                cx.update(|cx| view.read(cx).persistence.flush_blocking());
+                cx.run_until_parked();
+                cx.update_window(window, |_, window, cx| {
+                    view.update(cx, |view, cx| {
+                        assert_eq!(view.current().id, id);
+                        let project = store.load(&id).unwrap();
+                        assert_eq!(view.current().id, project.id);
+                        assert!(matches!(project.collections[0].requests[0].auth, Auth::Basic { .. }));
+                        view.copy_postman_collection(&project.collections[0].id, window, cx);
+                    });
+                }).unwrap();
+                let copied = cx.read_from_clipboard().unwrap().text().unwrap();
+                let imported = import::postman(&copied).unwrap();
+                assert_eq!(imported.requests_imported, 1);
+                assert!(matches!(imported.project.collections[0].requests[0].auth, Auth::Basic { .. }));
+            })
+            .unwrap()
+            .join();
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
     }
 }

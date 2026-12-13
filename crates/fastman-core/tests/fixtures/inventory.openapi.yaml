@@ -1,0 +1,76 @@
+openapi: 3.1.0
+info:
+  title: Inventory API
+  version: '1'
+servers:
+  - url: https://{tenant}.example.test/api
+    variables:
+      tenant:
+        default: demo
+  - url: https://other.example.test
+security:
+  - inventory: []
+paths:
+  /z:
+    get:
+      servers:
+        - url: /relative
+      security: []
+      responses:
+        '200':
+          description: OK
+  /items/{id}:
+    parameters:
+      - $ref: '#/components/parameters/Id'
+      - name: view
+        in: query
+        example: summary
+    post:
+      operationId: updateItem
+      parameters:
+        - name: view
+          in: query
+          schema:
+            default: full
+        - name: X-Inventory
+          in: header
+          example: openapi-api-key-canary
+        - name: Cookie
+          in: header
+          example: openapi-cookie-canary
+      requestBody:
+        $ref: '#/components/requestBodies/Update'
+      responses:
+        '200':
+          description: OK
+components:
+  parameters:
+    Id:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: integer
+        default: 42
+  requestBodies:
+    Update:
+      content:
+        application/json:
+          examples:
+            remote:
+              externalValue: https://unreachable.example.test/example
+            local:
+              $ref: '#/components/examples/Update~1Item'
+  examples:
+    Update/Item:
+      value:
+        name: chair
+        password: openapi-password-canary
+        access_token: 1234567
+  securitySchemes:
+    inventory:
+      type: apiKey
+      name: X-Inventory
+      in: header
+x-extension:
+  command: run-nothing

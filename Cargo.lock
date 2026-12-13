@@ -1859,6 +1859,7 @@ dependencies = [
  "libc",
  "reqwest",
  "serde",
+ "serde-saphyr",
  "serde_json",
  "tempfile",
  "tokio",

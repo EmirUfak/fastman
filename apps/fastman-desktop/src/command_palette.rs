@@ -76,7 +76,7 @@ impl PaletteAction {
             Self::FocusUrl => "Focus URL Bar",
             Self::FocusSearch => "Search Explorer",
             Self::OpenVariables => "Edit Project Variables & Environments",
-            Self::OpenImport => "Import Collection or cURL",
+            Self::OpenImport => "Import Postman, OpenAPI, or cURL",
             Self::ToggleTheme => "Toggle Theme (Light / Dark)",
             Self::CycleResponsePosition => "Cycle Response Layout",
         }
@@ -96,7 +96,7 @@ impl PaletteAction {
             Self::FocusUrl => "Jump cursor to the request URL bar",
             Self::FocusSearch => "Filter requests and folders in the sidebar",
             Self::OpenVariables => "Inspect or update plain, secret, and environment {{variables}}",
-            Self::OpenImport => "Import Collection v2.1 JSON or paste cURL",
+            Self::OpenImport => "Preview Postman collections, OpenAPI documents, or paste cURL",
             Self::ToggleTheme => "Switch between Dark and Light appearance",
             Self::CycleResponsePosition => "Rotate response pane (Right / Bottom / Left)",
         }

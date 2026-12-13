@@ -1,0 +1,29 @@
+{
+  "paths": {
+    "/session": {
+      "post": {
+        "requestBody": {
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "properties": {
+                  "label": {"type": "string", "default": "demo"}
+                }
+              }
+            }
+          }
+        },
+        "responses": {"200": {"description": "OK"}}
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "httpBasic": {"type": "http", "scheme": "basic"}
+    }
+  },
+  "security": [{"httpBasic": []}],
+  "info": {"title": "Sessions", "version": "1"},
+  "openapi": "3.0.3",
+  "servers": [{"url": "https://example.test"}]
+}

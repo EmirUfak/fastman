@@ -3198,7 +3198,7 @@ impl Render for WorkspaceView {
                     .outline()
                     .icon(svg_icon("icons/import.svg").small())
                     .label("Import")
-                    .tooltip("Import Collection v2.1 JSON or cURL")
+                    .tooltip("Import Postman, OpenAPI, or cURL")
                     .on_click(cx.listener(|view, _, window, cx| {
                         view.open_import_dialog(window, cx);
                     })),

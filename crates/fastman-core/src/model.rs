@@ -88,9 +88,9 @@ pub enum MultipartValue {
     },
 }
 
-/// Authentication is currently session-only. It is intentionally excluded from
-/// serialized projects until an OS keychain-backed persistence layer exists.
-#[derive(Clone, Default, PartialEq, Eq)]
+/// Literal credentials are session-only. Projects can persist template references.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(remote = "Auth", tag = "kind", rename_all = "snake_case")]
 pub enum Auth {
     #[default]
     None,
@@ -109,6 +109,39 @@ pub enum Auth {
         name: String,
         value: String,
     },
+}
+
+impl Auth {
+    pub(crate) fn persistable(&self) -> bool {
+        let reference = crate::security::is_pure_template_secret_value;
+        match self {
+            Self::None => false,
+            Self::Basic { username, password } => {
+                (username.is_empty() || reference(username))
+                    && (password.is_empty() || reference(password))
+                    && !(username.is_empty() && password.is_empty())
+            }
+            Self::Bearer { token } => reference(token),
+            Self::ApiKeyHeader { name, value } | Self::ApiKeyQuery { name, value } => {
+                !name.is_empty() && reference(value)
+            }
+        }
+    }
+
+    fn session_only(&self) -> bool {
+        !self.persistable()
+    }
+
+    fn deserialize_reference<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        let auth = Self::deserialize(de)?;
+        if matches!(auth, Self::None) || auth.persistable() {
+            Ok(auth)
+        } else {
+            Err(serde::de::Error::custom(
+                "Stored auth must use template references",
+            ))
+        }
+    }
 }
 
 // Credentials must never reach panic messages, logs, or test failure output.
@@ -142,7 +175,12 @@ pub struct ApiRequest {
     pub timeout_ms: u64,
     #[serde(default = "default_true")]
     pub verify_tls: bool,
-    #[serde(skip)]
+    #[serde(
+        default,
+        skip_serializing_if = "Auth::session_only",
+        serialize_with = "Auth::serialize",
+        deserialize_with = "Auth::deserialize_reference"
+    )]
     pub auth: Auth,
 }
 

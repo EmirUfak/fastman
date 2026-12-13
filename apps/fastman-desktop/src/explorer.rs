@@ -672,6 +672,8 @@ fn render_collection_row(
             let v1 = view_ctx.clone();
             let v2 = view_ctx.clone();
             let v_ren = view_ctx.clone();
+            let v_export = view_ctx.clone();
+            let id_export = id_menu.clone();
             let v_up = view_ctx.clone();
             let v_down = view_ctx.clone();
             let v_del = view_ctx.clone();
@@ -711,6 +713,13 @@ fn render_collection_row(
                             );
                         });
                     }),
+            )
+            .item(
+                PopupMenuItem::new("Copy Postman v2.1 JSON").on_click(move |_, window, cx| {
+                    let _ = v_export.update(cx, |view, cx| {
+                        view.copy_postman_collection(&id_export, window, cx);
+                    });
+                }),
             )
             .separator()
             .item(

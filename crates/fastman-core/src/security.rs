@@ -154,7 +154,10 @@ pub fn is_sensitive_var_name(name: &str) -> bool {
 pub fn is_pure_template_secret_value(raw: &str) -> bool {
     let mut rest = raw.trim();
     for prefix in ["bearer ", "basic ", "token ", "apikey ", "digest "] {
-        if rest.len() >= prefix.len() && rest[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        if rest
+            .get(..prefix.len())
+            .is_some_and(|part| part.eq_ignore_ascii_case(prefix))
+        {
             rest = rest[prefix.len()..].trim_start();
             break;
         }
@@ -183,48 +186,58 @@ pub fn is_pure_template_secret_value(raw: &str) -> bool {
     saw_var
 }
 
-const MAX_JSON_WALK_DEPTH: usize = 64;
+pub(crate) const MAX_JSON_WALK_DEPTH: usize = 128;
 
-fn walk_json_secrets(
+pub(crate) fn walk_sensitive_json_values(
     value: &mut serde_json::Value,
+    sensitive_key: Option<&str>,
     depth: usize,
-    on_secret: &mut impl FnMut(&str, &mut String),
+    on_secret: &mut impl FnMut(&str, &mut serde_json::Value),
 ) {
-    if depth >= MAX_JSON_WALK_DEPTH {
+    if depth > MAX_JSON_WALK_DEPTH {
         return;
     }
     match value {
         serde_json::Value::Object(map) => {
             for (k, v) in map.iter_mut() {
-                if let serde_json::Value::String(s) = v {
-                    if is_sensitive_param_name(k)
-                        && !s.trim().is_empty()
-                        && !is_pure_template_secret_value(s)
-                    {
-                        on_secret(k.trim(), s);
-                    }
+                let next_key = if is_sensitive_param_name(k) {
+                    Some(k.trim())
                 } else {
-                    walk_json_secrets(v, depth + 1, on_secret);
-                }
+                    sensitive_key
+                };
+                walk_sensitive_json_values(v, next_key, depth + 1, on_secret);
             }
         }
         serde_json::Value::Array(items) => {
             for item in items {
-                walk_json_secrets(item, depth + 1, on_secret);
+                walk_sensitive_json_values(item, sensitive_key, depth + 1, on_secret);
             }
         }
-        _ => {}
+        serde_json::Value::String(s) => {
+            if let Some(key) = sensitive_key
+                && !s.trim().is_empty()
+                && !is_pure_template_secret_value(s)
+            {
+                on_secret(key, value);
+            }
+        }
+        serde_json::Value::Number(_) | serde_json::Value::Bool(_) => {
+            if let Some(key) = sensitive_key {
+                on_secret(key, value);
+            }
+        }
+        serde_json::Value::Null => {}
     }
 }
 
-/// Replace plaintext secret string fields in a JSON payload with `<REDACTED>`.
+/// Replace plaintext secret fields in a JSON payload with `<REDACTED>`.
 /// Returns `Some(redacted_json)` when at least one field changed.
 pub fn redact_json_secrets(raw: &str) -> Option<String> {
     let mut root: serde_json::Value = serde_json::from_str(raw).ok()?;
     let mut changed = false;
-    walk_json_secrets(&mut root, 0, &mut |_, s| {
-        if s != "<REDACTED>" {
-            *s = "<REDACTED>".to_owned();
+    walk_sensitive_json_values(&mut root, None, 0, &mut |_, value| {
+        if value.as_str() != Some("<REDACTED>") {
+            *value = serde_json::Value::String("<REDACTED>".to_owned());
             changed = true;
         }
     });
@@ -271,7 +284,10 @@ pub fn try_extract_auth_from_header(key: &str, value: &str) -> Option<Auth> {
         return None;
     }
     if key_trimmed.eq_ignore_ascii_case("authorization") {
-        if val_trimmed.len() >= 7 && val_trimmed[..7].eq_ignore_ascii_case("bearer ") {
+        if val_trimmed
+            .get(..7)
+            .is_some_and(|part| part.eq_ignore_ascii_case("bearer "))
+        {
             let token = val_trimmed[7..].trim();
             if !token.is_empty() {
                 return Some(Auth::Bearer {
@@ -279,8 +295,9 @@ pub fn try_extract_auth_from_header(key: &str, value: &str) -> Option<Auth> {
                 });
             }
         }
-        if val_trimmed.len() >= 6
-            && val_trimmed[..6].eq_ignore_ascii_case("basic ")
+        if val_trimmed
+            .get(..6)
+            .is_some_and(|part| part.eq_ignore_ascii_case("basic "))
             && let Some(decoded) = decode_base64_utf8(val_trimmed[6..].trim())
             && !decoded.chars().any(char::is_control)
             && let Some((username, password)) = decoded.split_once(':')
@@ -406,9 +423,9 @@ pub fn collect_sensitive_request_findings(
                 }
             }
         }
-        HttpBody::Json(raw) => {
+        HttpBody::Json(raw) | HttpBody::Text(raw) => {
             if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(raw) {
-                walk_json_secrets(&mut parsed, 0, &mut |field_name, _| {
+                walk_sensitive_json_values(&mut parsed, None, 0, &mut |field_name, _| {
                     out.push(SensitiveFieldFinding {
                         request_name: request.name.clone(),
                         location: "JSON body field".to_owned(),
@@ -417,7 +434,7 @@ pub fn collect_sensitive_request_findings(
                 });
             }
         }
-        HttpBody::None | HttpBody::Text(_) | HttpBody::Bytes(_) | HttpBody::File(_) => {}
+        HttpBody::None | HttpBody::Bytes(_) | HttpBody::File(_) => {}
     }
 }
 
@@ -523,16 +540,7 @@ pub fn sanitize_request_credentials(request: &mut ApiRequest) -> SanitizeSummary
             }
         }
         if changed {
-            let mut rebuilt = base.to_owned();
-            if !kept_pairs.is_empty() {
-                rebuilt.push('?');
-                rebuilt.push_str(&kept_pairs.join("&"));
-            }
-            if let Some(fragment) = frag {
-                rebuilt.push('#');
-                rebuilt.push_str(fragment);
-            }
-            request.url = rebuilt;
+            request.url = rebuild_url_query(base, &kept_pairs, frag);
         }
     }
 
@@ -552,11 +560,14 @@ pub fn sanitize_request_credentials(request: &mut ApiRequest) -> SanitizeSummary
                 MultipartValue::File { .. } => true,
             });
         }
-        HttpBody::Json(raw) => {
+        HttpBody::Json(raw) | HttpBody::Text(raw) => {
             if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(raw) {
                 let mut changed = false;
-                walk_json_secrets(&mut parsed, 0, &mut |_, value| {
-                    value.clear();
+                walk_sensitive_json_values(&mut parsed, None, 0, &mut |_, value| {
+                    match value {
+                        serde_json::Value::String(s) => s.clear(),
+                        _ => *value = serde_json::Value::Null,
+                    }
                     changed = true;
                     summary.stripped_fields += 1;
                 });
@@ -565,7 +576,7 @@ pub fn sanitize_request_credentials(request: &mut ApiRequest) -> SanitizeSummary
                 }
             }
         }
-        HttpBody::None | HttpBody::Text(_) | HttpBody::Bytes(_) | HttpBody::File(_) => {}
+        HttpBody::None | HttpBody::Bytes(_) | HttpBody::File(_) => {}
     }
 
     summary
@@ -579,7 +590,7 @@ pub fn redact_url_secrets(raw_url: &str) -> String {
             if let Some((scheme, rest)) = cleaned.split_once("://") {
                 format!("{scheme}://<REDACTED>@{rest}")
             } else {
-                cleaned
+                format!("<REDACTED>@{cleaned}")
             }
         })
         .unwrap_or_else(|| raw_url.to_owned());
@@ -603,12 +614,7 @@ pub fn redact_url_secrets(raw_url: &str) -> String {
             })
             .collect();
         if modified {
-            let mut rebuilt = format!("{base}?{}", parts.join("&"));
-            if let Some(fragment) = frag {
-                rebuilt.push('#');
-                rebuilt.push_str(fragment);
-            }
-            url = rebuilt;
+            url = rebuild_url_query(base, &parts, frag);
         }
     }
     url
@@ -784,7 +790,7 @@ fn decode_base64_utf8(input: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-fn split_url_parts(raw: &str) -> Option<(&str, &str, Option<&str>)> {
+pub(crate) fn split_url_parts(raw: &str) -> Option<(&str, &str, Option<&str>)> {
     let (before_frag, frag) = raw
         .split_once('#')
         .map_or((raw, None), |(a, b)| (a, Some(b)));
@@ -792,10 +798,36 @@ fn split_url_parts(raw: &str) -> Option<(&str, &str, Option<&str>)> {
     Some((base, query, frag))
 }
 
-fn strip_url_userinfo(raw: &str) -> Option<(String, String, String)> {
-    let scheme_end = raw.find("://")?;
-    let prefix = &raw[..scheme_end + 3];
-    let after_scheme = &raw[scheme_end + 3..];
+pub(crate) fn rebuild_url_query(
+    base: &str,
+    parts: &[impl AsRef<str>],
+    fragment: Option<&str>,
+) -> String {
+    let mut rebuilt = base.to_owned();
+    if !parts.is_empty() {
+        rebuilt.push('?');
+        for (idx, part) in parts.iter().enumerate() {
+            if idx > 0 {
+                rebuilt.push('&');
+            }
+            rebuilt.push_str(part.as_ref());
+        }
+    }
+    if let Some(fragment) = fragment {
+        rebuilt.push('#');
+        rebuilt.push_str(fragment);
+    }
+    rebuilt
+}
+
+pub(crate) fn strip_url_userinfo(raw: &str) -> Option<(String, String, String)> {
+    let (prefix, after_scheme) = if let Some(scheme_end) = raw.find("://") {
+        (&raw[..scheme_end + 3], &raw[scheme_end + 3..])
+    } else if raw.starts_with("{{") {
+        ("", raw)
+    } else {
+        return None;
+    };
     let auth_end = after_scheme
         .find(['/', '?', '#'])
         .unwrap_or(after_scheme.len());
@@ -1109,5 +1141,47 @@ mod tests {
                 KeyValue::new("token", "{{runtime_token}}"),
             ])
         );
+    }
+
+    #[test]
+    fn json_text_nested_non_string_deep_and_schemeless_userinfo_secrets_are_detected_and_sanitized()
+    {
+        // Build JSON nested deeper than 64 levels (depth 70) with a secret leaf.
+        let mut deep = serde_json::json!({"password": "deep-secret-canary"});
+        for _ in 0..70 {
+            deep = serde_json::json!({"wrap": deep});
+        }
+        let mut req = ApiRequest::new(
+            "POST",
+            "TextJson",
+            "{{user}}:lit-pw-canary@example.test/api",
+        );
+        req.body = HttpBody::Text(
+            serde_json::json!({
+                "credentials": {"data": ["nested-canary"]},
+                "access_token": 1234567,
+                "deep": deep,
+            })
+            .to_string(),
+        );
+
+        let mut findings = Vec::new();
+        collect_sensitive_request_findings(&req, &mut findings);
+        assert_eq!(findings.len(), 4, "{findings:?}");
+
+        let redacted_url = redact_url_secrets(&req.url);
+        assert!(!redacted_url.contains("lit-pw-canary"));
+        assert!(redacted_url.contains("<REDACTED>@example.test/api"));
+
+        let summary = sanitize_request_credentials(&mut req);
+        assert_eq!(summary.moved_to_session_auth, 1);
+        assert_eq!(summary.stripped_fields, 3);
+        assert_eq!(req.url, "example.test/api");
+        let HttpBody::Text(body) = &req.body else {
+            panic!("expected text body");
+        };
+        assert!(!body.contains("nested-canary"));
+        assert!(!body.contains("1234567"));
+        assert!(!body.contains("deep-secret-canary"));
     }
 }

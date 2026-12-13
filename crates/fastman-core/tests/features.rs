@@ -1,6 +1,6 @@
 use fastman_core::{
     HttpEngine, ProjectStore,
-    import::collection_v21,
+    import::postman,
     model::{ApiRequest, Auth, Folder, HttpBody, KeyValue, Project},
 };
 use std::collections::BTreeMap;
@@ -71,14 +71,14 @@ fn import_reports_unsupported_features_and_preserves_body() {
       "method":"POST","url":{"raw":"https://example.com"},"auth":{},
       "header":[{"key":"X-Test","value":"yes","disabled":true}],
       "body":{"mode":"raw","raw":"{}","options":{"raw":{"language":"json"}}}}}]}]}"#;
-    let report = collection_v21(input).unwrap();
+    let report = postman(input).unwrap();
     assert_eq!(report.requests_imported, 1);
     let request = &report.project.collections[0].folders[0].requests[0];
     assert_eq!(request.body, HttpBody::Json("{}".into()));
     assert!(!request.headers[0].enabled);
     assert_eq!(report.warnings.len(), 4);
-    assert!(collection_v21(r#"{"info":{"schema":"v2.0"}}"#).is_err());
-    assert!(collection_v21("not json").is_err());
+    assert!(postman(r#"{"info":{"schema":"v2.0"}}"#).is_err());
+    assert!(postman("not json").is_err());
 }
 
 #[test]
@@ -98,7 +98,7 @@ fn imports_multipart_text_but_never_imports_file_references() {
         "method":"POST","url":"https://example.com",
         "body":{"mode":"file","file":{"src":"never-import.bin"}}
       }}]}"#;
-    let mut report = collection_v21(input).unwrap();
+    let mut report = postman(input).unwrap();
     assert_eq!(report.warnings.len(), 2);
     assert_eq!(report.sensitive_fields.len(), 1);
     report.sanitize_credentials();

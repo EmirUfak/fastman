@@ -263,7 +263,20 @@ impl ProjectStore {
     }
 
     pub fn save(&self, project: &Project) -> Result<()> {
+        self.save_project(project, false)
+    }
+
+    /// Create a project without replacing an existing file, even if this store loaded it.
+    pub fn save_new(&self, project: &Project) -> Result<()> {
+        self.save_project(project, true)
+    }
+
+    fn save_project(&self, project: &Project, new_only: bool) -> Result<()> {
         validate_project(project)?;
+        let encoded = serde_json::to_vec_pretty(project)?;
+        if encoded.len() > MAX_PROJECT_BYTES {
+            bail!("Serialized project exceeds maximum size ({MAX_PROJECT_BYTES} bytes)");
+        }
         let id = Uuid::parse_str(&project.id).context("Invalid project ID")?;
         let id_str = id.to_string();
         ensure_private_dir(&self.root)?;
@@ -275,6 +288,12 @@ impl ProjectStore {
 
         let dest = dir.join("project.json");
         if dest.exists() {
+            if new_only {
+                bail!(
+                    "Project '{}' already exists; import would overwrite it",
+                    project.name
+                );
+            }
             let disk_bytes = read_bounded(&dest, MAX_PROJECT_BYTES)?;
             let disk_digest = sha256(&disk_bytes);
             let known = self
@@ -299,10 +318,6 @@ impl ProjectStore {
             }
         }
 
-        let encoded = serde_json::to_vec_pretty(project)?;
-        if encoded.len() > MAX_PROJECT_BYTES {
-            bail!("Serialized project exceeds maximum size ({MAX_PROJECT_BYTES} bytes)");
-        }
         let new_digest = sha256(&encoded);
 
         let temp_path = dir.join(format!(".{}.tmp", Uuid::new_v4()));

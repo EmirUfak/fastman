@@ -80,7 +80,7 @@ For a packaged desktop binary, use a graphical Wayland or X11 session with Vulka
 - Request tabs edit the method, URL, Params, Auth, Headers, Body, and Settings. Use **Send**, **Cancel**, and **Save**.
 - Switch to **Chains** in the header to build declarative multi-step request flows on a horizontal canvas, wire JSON fields between steps, toggle per-step cookie isolation or `always_run` cleanup steps, and add status/header/JSON/latency checks.
 - `Ctrl+K` (`Cmd+K` on macOS) opens the command palette for projects, collections, requests, and common actions.
-- Import a Collection v2.1 JSON file or paste a cURL command. Use **Copy as cURL** to export a request with secrets redacted by default.
+- Import Postman v2.0/v2.1, OpenAPI 3.0/3.1 JSON or YAML, or paste a cURL command. Right-click a collection to copy Postman v2.1 JSON. See [interoperability](INTEROPERABILITY.md) for previews, credential handling, and format limits.
 
 ### CLI
 
@@ -90,6 +90,8 @@ The CLI uses the default workspace unless you pass `--workspace <id>` to a chain
 cargo run -p fastman-cli -- --help
 cargo run -p fastman-cli -- list
 cargo run -p fastman-cli -- import-collection ./my_collection.json
+cargo run -p fastman-cli -- import-openapi [--apply] ./openapi.yaml
+cargo run -p fastman-cli -- export-collection <project-uuid> [collection-uuid] > collection.json
 cargo run -p fastman-cli -- send [--raw] [--env <name-or-id>] <project-uuid> <request-uuid>
 cargo run -p fastman-cli -- chain list --project <project-uuid> [--json]
 cargo run -p fastman-cli -- chain validate --project <project-uuid> --chain <chain-uuid> --origin <https://api.example.com> [--env <name-or-id>] [--json]
@@ -146,7 +148,7 @@ Postman collection imports support multipart text fields and warn when a file-ba
 
 ### Where data is stored
 
-Each project is a JSON file (`schema_version = 1`) in the OS local data directory, or in `FASTMAN_HOME` if that is set. `Auth` credentials are kept in memory only, `Secret` variables are stored in the OS credential store (Windows Credential Manager, macOS Keychain, or Linux `secret-tool`), and `Env` variables read process environment variables at runtime. **Custom headers, query params, bodies, and plain variable values *are* saved to disk**, so don't put secrets in them. See [SECURITY.md](SECURITY.md#security-model--known-caveats).
+Each project is a JSON file (`schema_version = 1`) in the OS local data directory, or in `FASTMAN_HOME` if that is set. Literal `Auth` credentials are kept in memory only; template references can be saved. `Secret` variables are stored in the OS credential store (Windows Credential Manager, macOS Keychain, or Linux `secret-tool`), and `Env` variables read process environment variables at runtime. **Custom headers, query params, bodies, and plain variable values *are* saved to disk**, so don't put secrets in them. See [SECURITY.md](SECURITY.md#security-model--known-caveats).
 
 ## Features
 
@@ -159,7 +161,8 @@ Each project is a JSON file (`schema_version = 1`) in the OS local data director
 | Request chains | Visual horizontal flow canvas, auto-linked JSON inputs, status/header/JSON/latency checks, cookie isolation, `always_run` cleanup steps | `chain list`, `chain validate`, `chain run` (with `--json` and exit codes) |
 | Response viewer | Status, TTFB/download/total timing, size, final URL, searchable pretty or raw body, headers, cookies, persistent panel placement | Status, TTFB/download/total timing, escaped text output |
 | Command palette | `Ctrl+K` / `Cmd+K` fuzzy search across requests, folders, projects, workspaces, environments, and actions | — |
-| Collection v2.1 JSON import (subset) | Yes | `import-collection` |
+| Postman collection import/export (subset) | v2.0/v2.1 import; v2.1 export | `import-collection`, `export-collection` |
+| OpenAPI 3.0/3.1 import (subset) | JSON/YAML with preview | `import-openapi` |
 | cURL import | Yes (file `@path` arguments rejected safely) | — |
 | Copy as cURL (redacted by default) | Yes | — |
 
@@ -170,14 +173,14 @@ The following are **not implemented yet**:
 - **Requests:** OAuth 2.0, Digest, and AWS SigV4 auth; proxy and client-certificate configuration.
 - **Protocols:** GraphQL tooling, WebSocket, gRPC, and SSE.
 - **Automation:** scripted tests and full collection runners. Fastman supports declarative request chains with checks and captures, and will never execute JavaScript.
-- **Data:** collection export, request history, and streaming for large responses.
+- **Data:** request history and streaming for large responses.
 - **Distribution:** installers, publisher signing, and an automatic updater.
 
 ## Repository layout
 
 ```text
 apps/fastman-desktop/   GPUI workbench: explorer, request and response views
-apps/fastman-cli/       Headless list, import, and send
+apps/fastman-cli/       Headless list, import, export, and send
 crates/fastman-core/    GUI-free domain model, storage, HTTP, templates, import, and cURL
 .cargo/                 Shared Cargo aliases for formatting, lint, test, and check commands
 .github/                CI, release workflow, and issue/PR templates

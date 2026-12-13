@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Postman export and OpenAPI 3.0/3.1 import:** Added Postman v2.0/v2.1 import, redacted Postman v2.1 export (`export-collection` / Desktop context menu), and deterministic OpenAPI 3.0/3.1 JSON/YAML preview-and-save import (`import-openapi [--apply]` / Desktop **Import → OpenAPI**). Documented in `INTEROPERABILITY.md`.
 - **Native Windows and Linux release packaging:** Extended CI and tagged releases to build, test, and package both Windows x86_64 (`.exe` + license ZIP) and Linux x86_64 (`.tar.gz` with licenses), with SHA-256 sidecars verified before publishing.
 - **Streamed binary, file, and multipart uploads:** Added shared `bytes`, `file`, and `multipart` request bodies across Desktop, CLI, and chains with `FASTMAN_UPLOAD_DIR` / `FASTMAN_UPLOAD_ORIGIN` approval, 64 KiB chunked streaming, and framing/metadata checks.
 - **CLI workflow validation and machine-readable reports:** Added `fastman-cli chain validate`, `--timeout-ms`, Ctrl-C cancellation, schema-versioned `--json` reports, and atomic `--report <new-file>` output.

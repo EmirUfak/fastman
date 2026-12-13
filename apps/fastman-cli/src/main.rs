@@ -2,15 +2,14 @@ mod chain;
 
 use anyhow::{Context, Result, bail};
 use fastman_core::{
-    HttpEngine, OsSecretStore, ProjectStore,
-    import::{collection_v21, read_collection_file},
+    HttpEngine, OsSecretStore, ProjectStore, export, import, openapi,
     security::{sanitize_terminal_body, sanitize_terminal_line, summarize_sensitive_findings},
 };
 use std::path::Path;
 
 fn usage() {
     eprintln!(
-        "Fastman CLI v{}\n\n  fastman-cli list\n  fastman-cli import-collection [--strip-secrets | --allow-plaintext-secrets] <export.json>\n  fastman-cli send [--raw] [--env <name-or-id>] <project-id> <request-id>\n  fastman-cli chain list --project <id> [--workspace <id>] [--json]\n  fastman-cli chain validate --project <id> --chain <id> --origin <origin> [--workspace <id>] [--trust-origin <origin>]... [--env <name-or-id>] [--json]\n  fastman-cli chain run --project <id> --chain <id> --origin <origin> [--workspace <id>] [--trust-origin <origin>]... [--env <name-or-id>] [--timeout-ms <0..300000>] [--fail-on-http-error] [--report <new-file>] [--json]\n  fastman-cli --version\n  fastman-cli --help\n\n--fail-on-http-error: fail on HTTP 4xx/5xx unless explicitly asserted.\nChain exit codes: 0 passed, 2 configuration/policy, 3 transport/timeout/cancellation, 4 assertion/HTTP status policy, 5 capture/missing dependency.\nProject data: FASTMAN_HOME or the OS local data directory /fastman",
+        "Fastman CLI v{}\n\n  fastman-cli list\n  fastman-cli import-collection [--strip-secrets | --allow-plaintext-secrets] <export.json>\n  fastman-cli import-openapi [--apply] <spec.json|spec.yaml>\n  fastman-cli export-collection <project-id> [collection-id]\n  fastman-cli send [--raw] [--env <name-or-id>] <project-id> <request-id>\n  fastman-cli chain list --project <id> [--workspace <id>] [--json]\n  fastman-cli chain validate --project <id> --chain <id> --origin <origin> [--workspace <id>] [--trust-origin <origin>]... [--env <name-or-id>] [--json]\n  fastman-cli chain run --project <id> --chain <id> --origin <origin> [--workspace <id>] [--trust-origin <origin>]... [--env <name-or-id>] [--timeout-ms <0..300000>] [--fail-on-http-error] [--report <new-file>] [--json]\n  fastman-cli --version\n  fastman-cli --help\n\nimport-openapi previews by default; --apply saves a new project.\nexport-collection writes Postman v2.1 JSON to stdout.\n\n--fail-on-http-error: fail on HTTP 4xx/5xx unless explicitly asserted.\nChain exit codes: 0 passed, 2 configuration/policy, 3 transport/timeout/cancellation, 4 assertion/HTTP status policy, 5 capture/missing dependency.\nProject data: FASTMAN_HOME or the OS local data directory /fastman",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -80,8 +79,8 @@ async fn main() -> Result<()> {
                 bail!("--strip-secrets and --allow-plaintext-secrets cannot be combined");
             }
             let path = path.context("Missing collection JSON filename")?;
-            let json = read_collection_file(Path::new(&path))?;
-            let mut report = collection_v21(&json)?;
+            let json = import::read_import_file(Path::new(&path))?;
+            let mut report = import::postman(&json)?;
             if !report.sensitive_fields.is_empty() {
                 if strip_secrets {
                     let removed = report.sanitize_credentials();
@@ -104,7 +103,7 @@ async fn main() -> Result<()> {
                     );
                 }
             }
-            store.save(&report.project)?;
+            store.save_new(&report.project)?;
             println!(
                 "Imported {} request(s) into {} ({})",
                 report.requests_imported,
@@ -114,6 +113,81 @@ async fn main() -> Result<()> {
             for warning in report.warnings {
                 eprintln!("Warning: {}", sanitize_terminal_line(&warning));
             }
+        }
+        "import-openapi" => {
+            let mut apply = false;
+            let mut path = None;
+            for arg in args {
+                match arg.as_str() {
+                    "--apply" => apply = true,
+                    option if option.starts_with('-') => {
+                        bail!("Unknown option for import-openapi: {option}")
+                    }
+                    _ if path.is_none() => path = Some(arg),
+                    extra => bail!("Unexpected argument for import-openapi: {extra}"),
+                }
+            }
+            let path = path.context("Missing OpenAPI filename")?;
+            let input = import::read_import_file(Path::new(&path))?;
+            let report = openapi::import(&input)?;
+            for warning in &report.warnings {
+                eprintln!("Warning: {}", sanitize_terminal_line(warning));
+            }
+            if apply {
+                store.save_new(&report.project)?;
+                println!(
+                    "Imported {} request(s) into {} ({})",
+                    report.requests_imported,
+                    sanitize_terminal_line(&report.project.name),
+                    report.project.id
+                );
+            } else {
+                println!(
+                    "Preview: {} request(s) for {} ({})",
+                    report.requests_imported,
+                    sanitize_terminal_line(&report.project.name),
+                    report.project.id
+                );
+                for request in &report.project.collections[0].requests {
+                    println!(
+                        "{}\t{}\t{}",
+                        request.method,
+                        sanitize_terminal_line(&request.name),
+                        sanitize_terminal_line(&request.url)
+                    );
+                }
+            }
+        }
+        "export-collection" => {
+            let id = args.next().context("Missing project ID")?;
+            let collection = args.next();
+            if let Some(extra) = args.next() {
+                bail!("Unexpected argument for export-collection: {extra}");
+            }
+            let project = store.load(&id)?;
+            let collection = match (collection.as_deref(), project.collections.as_slice()) {
+                (Some(id), _) => id,
+                (None, [only]) => &only.id,
+                (None, _) => bail!(
+                    "Specify a collection ID ({} available): {}",
+                    project.collections.len(),
+                    project
+                        .collections
+                        .iter()
+                        .map(|collection| format!(
+                            "{} ({})",
+                            sanitize_terminal_line(&collection.id),
+                            sanitize_terminal_line(&collection.name)
+                        ))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            };
+            let report = export::postman(&project, collection)?;
+            for warning in report.warnings {
+                eprintln!("Warning: {}", sanitize_terminal_line(&warning));
+            }
+            println!("{}", report.json);
         }
         "send" => {
             let mut raw_output = false;
