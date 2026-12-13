@@ -2,12 +2,12 @@
 
 ## Supported Versions
 
-Fastman is currently in pre-1.0 development (`0.3.x`). Security fixes target the latest `0.3.x` release on the default branch.
+Fastman is currently in pre-1.0 development (`0.4.x`). Security fixes target the latest `0.4.x` release on the default branch.
 
 | Version | Supported |
 |---|---|
-| 0.3.x | Yes |
-| < 0.3.0 | No |
+| 0.4.x | Yes |
+| < 0.4.0 | No |
 
 ## Reporting a Vulnerability
 
@@ -31,6 +31,7 @@ Instead, report it privately through **[GitHub Private Vulnerability Reporting](
 
 - `Auth` credentials are excluded from serialized `project.json` (`#[serde(skip)]`).
 - **Variables & Secrets:** Typed `Secret` variables store secret values in the OS credential store (Windows Credential Manager, macOS Keychain, Linux Secret Service via `secret-tool`) and `Env` variables read named process environment variables at runtime; `project.json` stores only reference metadata (`backend` and `key` or `var`), never plaintext secret values. Plain headers, query params, bodies, and plain variables **are** persisted locally; Fastman flags recognized plaintext credentials in request drafts with one-click Move-to-Auth / strip and masks secret values in previews and redacted cURL exports.
+- **Credential-store availability:** Windows needs access to Credential Manager in the current user session. macOS requires an accessible Keychain through `/usr/bin/security`; it may prompt for access. Linux requires `secret-tool` (`libsecret-tools` on Ubuntu), a D-Bus user session, and an unlocked Secret Service provider. If a referenced secret is missing or the store cannot be accessed, operations requiring that value fail; Fastman does not fall back to plaintext storage. `Env` variables do not need a credential-store session.
 - **Imports:** Collection v2.1 JSON and cURL imports validate HTTP methods and `http`/`https` schemes, enforce file-size and nesting caps, and detect sensitive headers/query params/URL userinfo before saving (moving recognized credentials to session-only `Auth` or stripping/requiring explicit opt-in).
 - **Redirects & TLS:** TLS certificate verification is enabled by default and never silently disabled by imports (explicit per-request opt-out is available for local/self-signed development endpoints). Redirects do not emit `Referer` headers and stop automatically before cross-origin hops or HTTPS-to-HTTP downgrades.
 - **Clipboard & Terminal:** cURL export redacts credentials and keeps `{{variables}}` unexpanded by default (full export requires explicit confirmation), validates/quotes HTTP methods, uses `--url` / `--data-raw`, and escapes control characters. CLI output escapes terminal control sequences unless `--raw` is explicitly passed.

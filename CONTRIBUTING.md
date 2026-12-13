@@ -49,7 +49,7 @@ cargo lint-all    # Clippy across the whole workspace, warnings as errors
 cargo check-all   # compile check across all workspace targets (used by MSRV CI)
 ```
 
-**Checks that depend on the OS.** CI runs the full workspace checks on **Windows** only, and `cargo audit` on Linux. CI also runs `cargo check-all` with the declared minimum Rust version (1.100). If you can't run the desktop checks locally, or you only tested on Linux or macOS, say so in the pull request. Write "not run" rather than ticking the box.
+**Checks that depend on the OS.** CI runs the full workspace tests, Clippy, and release builds on native **Windows** (`windows-2025`) and **Linux** (`ubuntu-24.04`), `cargo check-all` on the declared minimum Rust version (1.100), and `cargo audit` on Linux. If you can't run the desktop checks locally, or you only tested on one OS, say so in the pull request. Write "not run" rather than ticking the box.
 
 ### Desktop save and navigation smoke test
 
@@ -69,7 +69,7 @@ The automated project-switch test checks saving and conflict handling without op
 5. **Preserve the security invariants:**
    - Never disable TLS verification silently. The only opt-out is the explicit per-request setting.
    - Never run imported requests or scripts automatically.
-   - Keep `Auth` credentials out of serialized project JSON (`#[serde(skip)]`) until Fastman integrates with the OS credential store.
+   - Keep literal `Auth` credentials out of serialized project JSON; only template references may be persisted, and `Secret` values belong in the OS credential store.
    - Never put real credentials or tokens in tests or fixtures.
 6. **Pin GPUI Kit.** Check APIs against `gpui-kit = "=0.11.0"` (with `gpui-fast`) and don't mix GPUI forks.
 7. **Test your changes.** Add focused unit or integration tests. Avoid `#[allow(...)]` unless it is narrowly justified.
@@ -81,5 +81,15 @@ The automated project-switch test checks saving and conflict handling without op
 2. In `CHANGELOG.md`, move the `[Unreleased]` entries into a new dated version section and update the comparison links at the bottom.
 3. Check that the README's Download, Platform support, Features, and Current limitations sections match what the release actually ships.
 4. Review third-party license notices for the binary distribution, for example with `cargo about` or `cargo deny check licenses`.
-5. Tag `vX.Y.Z` on `main` and push the tag. The [release workflow](.github/workflows/release.yml) checks that the tag matches `fastman-desktop` in `Cargo.toml`, then builds and publishes `fastman-desktop-<tag>-windows-x86_64.exe` and its `.sha256` checksum.
+5. Tag `vX.Y.Z` on `main` and push the tag. The [release workflow](.github/workflows/release.yml) checks that the tag matches `fastman-desktop` in `Cargo.toml`, builds and verifies both native platforms, and publishes `fastman-desktop-<tag>-windows-x86_64.exe`, `fastman-desktop-<tag>-windows-x86_64-licenses.zip`, `fastman-desktop-<tag>-linux-x86_64-unsigned.tar.gz`, and their `.sha256` sidecars.
 6. Edit the generated release notes so they match the changelog and README, including which features are desktop-only and which are in the CLI.
+
+### Release smoke checks
+
+Before tagging a release, run these manual checks against a packaged binary using a disposable `FASTMAN_HOME`, the [local Test API fixture](tools/test-api/README.md), and fake secrets only:
+
+1. **Startup and persistence:** Launch the packaged desktop binary, open or create a workspace, add `GET http://127.0.0.1:4010/health`, save, quit, reopen, and confirm the request persists and returns `200`.
+2. **Request chain:** Add a second localhost request, save a chain with `200` status checks, run it, and confirm both steps pass.
+3. **OS credential store:** Create a `Secret` variable with a fake value, reference it in a header, reopen the workspace, and confirm the request resolves without storing plaintext in `project.json`. Delete the secret from the OS store and confirm sends fail without plaintext fallback. On Linux, also verify launching without `secret-tool` on `PATH` fails cleanly. For a headless round-trip check, run `cargo test --locked -p fastman-core os_secret_store_roundtrip -- --ignored`.
+4. **Binary and multipart uploads:** Under **Body → Binary / Multipart**, save and reopen inline bytes, a file reference, and multipart fields using an isolated `FASTMAN_UPLOAD_DIR` and `FASTMAN_UPLOAD_ORIGIN=http://127.0.0.1:4010`. Confirm valid uploads send and missing files are rejected.
+5. **CLI Ctrl-C cancellation:** Run a saved chain whose first request hits `GET http://127.0.0.1:4010/delay/5000` (timeout > 5s) followed by `/health` using `chain run --json`. Press Ctrl-C while the first step is pending and confirm exit code `3`, outcome `cancelled`, and the second step `skipped`.

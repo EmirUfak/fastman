@@ -16,25 +16,29 @@ Fastman is for developers who want a fast desktop API client that keeps everythi
 
 ## Download
 
-Prebuilt binaries are published on [GitHub Releases](https://github.com/EmirUfak/fastman/releases).
+Published [GitHub Releases](https://github.com/EmirUfak/fastman/releases/latest) distribute unsigned desktop binaries with SHA-256 sidecars. The [Rust checks workflow](https://github.com/EmirUfak/fastman/actions/workflows/rust.yml) also attaches short-lived CI artifacts to successful native jobs.
 
-| Platform | Binary | Notes |
+| Platform | Release assets | CI artifacts |
 |---|---|---|
-| Windows x86_64 | Yes | Portable desktop executable; no installer. |
-| Linux, macOS | No | Build from source; see [Platform support](#platform-support). |
+| Windows x86_64 | Portable `.exe`, license ZIP, and SHA-256 sidecars | Desktop package (`.exe`, license ZIP, `.sha256`) and CLI artifact |
+| Linux x86_64 | `.tar.gz` with licenses and SHA-256 sidecar | Desktop `.tar.gz` and `.sha256` |
+| macOS | None (build from source) | Not in the release matrix |
 
-- **Releases** ship the desktop app as `fastman-desktop-<tag>-windows-x86_64.exe`, along with a `.sha256` checksum file (`fastman-desktop-<tag>-windows-x86_64.exe.sha256` from the [release workflow](.github/workflows/release.yml) for `v0.3.1+`). To use the CLI, build it from source (`cargo run --release -p fastman-cli -- --help`).
-- **The binaries are not code-signed**, so Windows SmartScreen may warn you the first time you run them. You can check the download against the published SHA-256 checksum when one is provided:
+The [release workflow](.github/workflows/release.yml) publishes only after the tag matches the desktop version and both native jobs pass. The CLI is available from source; Windows push builds also attach a separate CI CLI artifact.
 
-  ```powershell
-  Get-FileHash .\fastman-desktop-<tag>-windows-x86_64.exe -Algorithm SHA256
-  ```
+The files are distributed without a publisher signature. Windows SmartScreen may warn. Verify the SHA-256 before extracting or running a download:
+
+```powershell
+Get-FileHash .\fastman-desktop-<tag>-windows-x86_64.exe -Algorithm SHA256
+```
+
+Compare the Windows output to the matching `.sha256` file. On Linux, run `sha256sum --check <archive>.sha256` beside the downloaded files. Extract a verified Linux archive with `tar -xzf <archive>`; it preserves the executable bit.
 
 ## Quick start (from source)
 
 1. **Install the prerequisites:**
    - Rust stable `>= 1.100` via [rustup](https://rustup.rs). The repository's `rust-toolchain.toml` selects the stable channel.
-   - The native build prerequisites for GPUI on your OS. GPUI Kit is built on Zed's GPUI, so follow Zed's per-OS guides: [Windows](https://github.com/zed-industries/zed/blob/main/docs/src/development/windows.md), [Linux](https://github.com/zed-industries/zed/blob/main/docs/src/development/linux.md), [macOS](https://github.com/zed-industries/zed/blob/main/docs/src/development/macos.md). On Windows, that means Visual Studio or Build Tools with the **Desktop development with C++** workload (MSVC and the Windows SDK).
+   - The native build prerequisites for GPUI on your OS. GPUI Kit is built on Zed's GPUI, so follow Zed's per-OS guides: [Windows](https://github.com/zed-industries/zed/blob/main/docs/src/development/windows.md), [Linux](https://github.com/zed-industries/zed/blob/main/docs/src/development/linux.md), [macOS](https://github.com/zed-industries/zed/blob/main/docs/src/development/macos.md). On Windows, install Visual Studio or Build Tools with **Desktop development with C++** (MSVC and the Windows SDK). For Linux packages, see [Platform support](#platform-support).
 2. **Clone the repository and run the app:**
 
    ```sh
@@ -49,13 +53,23 @@ To test and lint core and CLI without a GUI toolchain, run `cargo test-core` and
 
 ## Platform support
 
-| Platform | Status |
-|---|---|
-| Windows x86_64 | **Tested.** CI runs format, Clippy, tests, and a release build on every push. Release binaries are Windows-only. |
-| Linux | **Untested.** `fastman-core` and `fastman-cli` have no GUI dependencies and are expected to build. The desktop app depends on GPUI's Linux support. |
-| macOS | **Untested.** Same as Linux. |
+| Platform | Native CI runner | Notes and limits |
+|---|---|---|
+| Windows x86_64 | Windows Server 2025 (`windows-2025`) | Portable desktop build and license ZIP. Minimum Windows client version is unverified. |
+| Linux x86_64 | Ubuntu 24.04 (`ubuntu-24.04`) | Packaged desktop `.tar.gz`. Older distributions and minimum glibc/kernel versions are unverified. |
 
-Reports from Linux and macOS builds are welcome. Please open an issue with your OS, architecture, and build output.
+macOS is outside the release matrix (build from source). Windows arm64, Linux arm64, and other architectures are unverified. See [CONTRIBUTING.md](CONTRIBUTING.md#release-smoke-checks) for manual release smoke checks.
+
+**Linux build prerequisites (Ubuntu 24.04):**
+
+```sh
+sudo apt-get install clang cmake pkg-config libfontconfig1-dev libssl-dev \
+  libwayland-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libvulkan1
+```
+
+For a packaged desktop binary, use a graphical Wayland or X11 session with Vulkan or OpenGL/EGL drivers. On Ubuntu, runtime packages include `libxcb1`, `libxkbcommon0`, `libxkbcommon-x11-0`, `libwayland-client0`, `libfontconfig1`, and the loader and driver for your GPU (for example `libvulkan1`, `mesa-vulkan-drivers`, `libegl1`, `libgl1`, and `libgl1-mesa-dri` for Mesa). Install fonts appropriate for your locale. Build runner versions are test environments, not minimum OS requirements.
+
+**Credential storage:** `Secret` variables require Windows Credential Manager in the current user session, an accessible macOS login Keychain, or Linux `secret-tool` (`libsecret-tools` on Ubuntu) with a running D-Bus user session and an unlocked Secret Service provider such as GNOME Keyring or KWallet with Secret Service enabled. `Env` variables read process environment variables and need no credential store. See [SECURITY.md](SECURITY.md#security-model--known-caveats).
 
 ## Usage
 
@@ -153,11 +167,11 @@ Each project is a JSON file (`schema_version = 1`) in the OS local data director
 
 The following are **not implemented yet**:
 
-- **Requests:** OAuth 2.0, Digest, and AWS SigV4 auth; multipart and binary uploads; proxy and client-certificate configuration.
+- **Requests:** OAuth 2.0, Digest, and AWS SigV4 auth; proxy and client-certificate configuration.
 - **Protocols:** GraphQL tooling, WebSocket, gRPC, and SSE.
 - **Automation:** scripted tests and full collection runners. Fastman supports declarative request chains with checks and captures, and will never execute JavaScript.
 - **Data:** collection export, request history, and streaming for large responses.
-- **Distribution:** installers, code signing, prebuilt CLI binaries, and Linux/macOS binaries.
+- **Distribution:** installers, publisher signing, and an automatic updater.
 
 ## Repository layout
 

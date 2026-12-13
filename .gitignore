@@ -11,4 +11,5 @@ fastman-data/
 .env.*
 !*.example
 /docs/
+*-HANDOFF.md
 tools/test-api/node_modules/

@@ -4342,6 +4342,76 @@ mod tests {
     }
 
     #[test]
+    fn upload_editor_saves_and_reopens_supported_bodies() {
+        run_view_test(|| {
+            let root = tempfile::tempdir().unwrap();
+            let store = ProjectStore::at(root.path());
+            seed_request(&store);
+            let mut cx = TestAppContext::single();
+            cx.update(gpui_kit::init);
+            let (window, view) = cx
+                .update(|cx| {
+                    gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                        cx.new(|cx| WorkspaceView::with_store(store.clone(), window, cx).unwrap())
+                    })
+                })
+                .unwrap();
+
+            for json in [
+                r#"{"kind":"bytes","value":[0,255,128]}"#,
+                r#"{"kind":"file","value":{"name":"sample.bin","length":3}}"#,
+                r#"{"kind":"multipart","value":[{"name":"note","kind":"text","text":"smoke"},{"name":"attachment","kind":"file","file":{"name":"sample.bin","length":3}}]}"#,
+            ] {
+                let expected: fastman_core::HttpBody = serde_json::from_str(json).unwrap();
+                let (project_id, request_id) = cx
+                    .update_window(window, |_, window, cx| {
+                        view.update(cx, |view, cx| {
+                            view.body_kind = super::BodyKind::Upload;
+                            WorkspaceView::set_editor(&view.body_editor, json, window, cx);
+                            view.mark_dirty(cx);
+                            assert!(view.save(Some(window), cx));
+                            (view.current().id.clone(), view.selected_id.clone().unwrap())
+                        })
+                    })
+                    .unwrap();
+                drain_persistence(&mut cx, &view);
+                let project = store.load(&project_id).unwrap();
+                let request = project.find_request(&request_id).unwrap();
+                assert_eq!(request.body, expected);
+                cx.update_window(window, |_, window, cx| {
+                    view.update(cx, |view, cx| {
+                        view.populate_editor_from_request(request.clone(), false, window, cx);
+                        assert_eq!(view.body_kind, super::BodyKind::Upload);
+                        assert_eq!(view.snapshot_draft_request(cx).unwrap().body, expected);
+                    });
+                })
+                .unwrap();
+            }
+
+            // Invalid Upload JSON must not hide plaintext credential warnings on URL/headers.
+            cx.update_window(window, |_, window, cx| {
+                view.update(cx, |view, cx| {
+                    view.body_kind = super::BodyKind::Upload;
+                    WorkspaceView::set_editor(&view.body_editor, "{invalid json", window, cx);
+                    view.url.update(cx, |input, cx| {
+                        input.set_value(
+                            "https://alice:upload-pw-canary@example.test/upload",
+                            window,
+                            cx,
+                        );
+                    });
+                    view.refresh_template_inspection(cx);
+                    assert!(
+                        !view.draft_sensitive_findings.is_empty(),
+                        "expected URL userinfo finding even when upload JSON is invalid"
+                    );
+                });
+            })
+            .unwrap();
+        });
+    }
+
+    #[test]
     fn verify_tls_defaults_true_and_persists_through_draft_and_reload() {
         run_view_test(check_verify_tls_persistence);
     }

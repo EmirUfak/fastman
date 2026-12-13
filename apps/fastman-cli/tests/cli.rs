@@ -611,4 +611,28 @@ fn send_resolves_environments_and_env_secret_refs_without_plaintext_on_disk() {
     assert!(missing_err.contains("api_key"));
 
     server.join().unwrap();
+
+    #[cfg(target_os = "linux")]
+    {
+        project.secret_variables.insert(
+            "api_key".into(),
+            SecretRef::Keychain {
+                key: "smoke-missing-backend".into(),
+            },
+        );
+        store.save(&project).unwrap();
+        let missing_backend = Command::new(env!("CARGO_BIN_EXE_fastman-cli"))
+            .env("FASTMAN_HOME", &home)
+            .env("PATH", dir.path())
+            .args(["send", &project.id, &req_id])
+            .output()
+            .unwrap();
+        assert!(!missing_backend.status.success());
+        let error = String::from_utf8_lossy(&missing_backend.stderr);
+        assert!(error.contains("api_key"), "{error}");
+        assert!(
+            error.contains("secret-tool (libsecret) is not installed"),
+            "{error}"
+        );
+    }
 }
