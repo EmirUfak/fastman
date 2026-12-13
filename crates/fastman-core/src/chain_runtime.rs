@@ -231,13 +231,17 @@ mod tests {
             status: 200,
             reason: "OK".into(),
             ttfb_ms: 1,
-            download_ms: 0,
+            body_read_ms: 0,
             elapsed_ms: 1,
             final_url: "https://example.com/".into(),
             headers: vec![("Token".into(), token.into())],
-            body: String::new(),
-            bytes_received: 0,
+            body: Vec::new(),
+            decoded_bytes_observed: 0,
+            captured_bytes: 0,
             truncated: false,
+            transfer_limited: false,
+            content_type: None,
+            charset: None,
         }
     }
 

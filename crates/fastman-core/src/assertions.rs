@@ -118,7 +118,7 @@ pub(crate) fn assertion_failures<'a>(
                         return Some(failure(AssertionError::TruncatedBody));
                     }
                     let Ok(json) =
-                        json.get_or_insert_with(|| serde_json::from_str::<Value>(&response.body))
+                        json.get_or_insert_with(|| serde_json::from_slice::<Value>(&response.body))
                     else {
                         return Some(failure(AssertionError::MalformedJson));
                     };
@@ -157,13 +157,11 @@ pub(crate) fn assertion_failures<'a>(
                     }
                 }
                 AssertionRule::BodySize { max_bytes }
-                    if (response.bytes_received as u64) > *max_bytes
-                        || (response.truncated
-                            && (response.bytes_received as u64) == *max_bytes) =>
+                    if (response.decoded_bytes_observed as u64) > *max_bytes =>
                 {
                     AssertionError::BodySizeExceeded
                 }
-                AssertionRule::BodySize { .. } if response.truncated => {
+                AssertionRule::BodySize { .. } if response.transfer_limited => {
                     AssertionError::TruncatedBody
                 }
                 AssertionRule::Latency { max_ms } if response.elapsed_ms > u128::from(*max_ms) => {
@@ -221,16 +219,20 @@ mod tests {
             status: 200,
             reason: "OK".into(),
             ttfb_ms: 5,
-            download_ms: 20,
+            body_read_ms: 20,
             elapsed_ms: 25,
             final_url: "https://example.com".into(),
             headers: vec![
                 ("X-Mode".into(), "test".into()),
                 ("x-mode".into(), "live".into()),
             ],
-            body: r#"{"items":[{"a/b":42}],"empty":null}"#.into(),
-            bytes_received: 35,
+            body: r#"{"items":[{"a/b":42}],"empty":null}"#.as_bytes().to_vec(),
+            decoded_bytes_observed: 35,
+            captured_bytes: 35,
             truncated: false,
+            transfer_limited: false,
+            content_type: None,
+            charset: None,
         }
     }
 
@@ -324,7 +326,9 @@ mod tests {
     #[test]
     fn checks_numeric_order_without_coercion_or_integer_rounding() {
         let mut response = response();
-        response.body = r#"{"count":9007199254740993,"text":"9007199254740993"}"#.into();
+        response.body = r#"{"count":9007199254740993,"text":"9007199254740993"}"#
+            .as_bytes()
+            .to_vec();
         for (comparison, expected, passes) in [
             (NumericComparison::Greater, "9007199254740992.0", true),
             (NumericComparison::GreaterOrEqual, "9007199254740993", true),
@@ -353,14 +357,14 @@ mod tests {
     #[test]
     fn checks_string_containment_and_body_size_boundaries() {
         let mut response = response();
-        response.body = r#"{"text":"café","count":123}"#.into();
-        response.bytes_received = response.body.len();
+        response.body = r#"{"text":"café","count":123}"#.as_bytes().to_vec();
+        response.decoded_bytes_observed = response.body.len();
         let contains = |pointer: &str, substring: &str| AssertionRule::JsonStringContains {
             pointer: pointer.into(),
             substring: substring.into(),
         };
         let limit = |max_bytes| AssertionRule::BodySize { max_bytes };
-        let size = response.bytes_received as u64;
+        let size = response.decoded_bytes_observed as u64;
         assert!(evaluate_assertions(&[contains("/text", "fé"), limit(size)], &response).is_ok());
         for (rule, expected) in [
             (contains("/text", "FÉ"), AssertionError::JsonMismatch),
@@ -373,12 +377,15 @@ mod tests {
             );
         }
         response.truncated = true;
+        response.decoded_bytes_observed += 1;
+        assert!(evaluate_assertions(&[limit(size + 1)], &response).is_ok());
         assert_eq!(
             evaluate_assertions(&[limit(size)], &response)
                 .unwrap_err()
                 .reason,
             AssertionError::BodySizeExceeded
         );
+        response.transfer_limited = true;
         assert_eq!(
             evaluate_assertions(&[limit(size + 1)], &response)
                 .unwrap_err()

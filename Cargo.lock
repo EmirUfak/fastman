@@ -1855,8 +1855,10 @@ name = "fastman-core"
 version = "0.4.1"
 dependencies = [
  "anyhow",
+ "flate2",
  "futures-util",
  "libc",
+ "mime",
  "reqwest",
  "serde",
  "serde-saphyr",

@@ -215,7 +215,7 @@ async fn sends_request_fields_and_authentication() {
         assert!(wire.contains("content-type: application/json"));
         assert!(wire.ends_with(r#"{"ok":true}"#));
         assert_eq!(response.status, 201);
-        assert_eq!(response.body, "ok");
+        assert_eq!(response.body, b"ok");
         assert!(
             response
                 .headers
@@ -280,13 +280,20 @@ async fn response_limit_and_non_utf8_are_reported() {
             .send(&request, &BTreeMap::new())
             .await
             .unwrap();
-        assert_eq!(response.bytes_received, expected_bytes);
+        assert_eq!(response.captured_bytes, expected_bytes);
+        assert_eq!(
+            response.decoded_bytes_observed,
+            expected_bytes + usize::from(truncated)
+        );
+        assert!(!response.transfer_limited);
         assert_eq!(response.truncated, truncated);
         if is_utf8 {
             assert_eq!(response.body.len(), expected_bytes);
         } else {
-            assert!(response.body.contains("non-UTF8 response"));
-            assert!(response.body.contains("ff fe"));
+            assert_eq!(response.body, [0xff, 0xfe]);
+            let preview = response.body_preview(1024);
+            assert!(preview.text.contains("non-UTF8 response"));
+            assert!(preview.text.contains("ff fe"));
         }
         server.await.unwrap();
     }

@@ -81,6 +81,7 @@ For a packaged desktop binary, use a graphical Wayland or X11 session with Vulka
 - Switch to **Chains** in the header to build declarative multi-step request flows on a horizontal canvas, wire JSON fields between steps, toggle per-step cookie isolation or `always_run` cleanup steps, and add status/header/JSON/latency checks.
 - `Ctrl+K` (`Cmd+K` on macOS) opens the command palette for projects, collections, requests, and common actions.
 - Import Postman v2.0/v2.1, OpenAPI 3.0/3.1 JSON or YAML, or paste a cURL command. Right-click a collection to copy Postman v2.1 JSON. See [interoperability](INTEROPERABILITY.md) for previews, credential handling, and format limits.
+- Inspect bounded text/hex response previews or use **Download…** to stream large HTTP 2xx responses up to 512 MiB to a new file. See [responses and downloads](RESPONSES.md).
 
 ### CLI
 
@@ -92,7 +93,7 @@ cargo run -p fastman-cli -- list
 cargo run -p fastman-cli -- import-collection ./my_collection.json
 cargo run -p fastman-cli -- import-openapi [--apply] ./openapi.yaml
 cargo run -p fastman-cli -- export-collection <project-uuid> [collection-uuid] > collection.json
-cargo run -p fastman-cli -- send [--raw] [--env <name-or-id>] <project-uuid> <request-uuid>
+cargo run -p fastman-cli -- send [--raw] [--env <name-or-id>] [--output <new-file>] <project-uuid> <request-uuid>
 cargo run -p fastman-cli -- chain list --project <project-uuid> [--json]
 cargo run -p fastman-cli -- chain validate --project <project-uuid> --chain <chain-uuid> --origin <https://api.example.com> [--env <name-or-id>] [--json]
 cargo run -p fastman-cli -- chain run --project <project-uuid> --chain <chain-uuid> --origin <https://api.example.com> [--env <name-or-id>] [--timeout-ms <ms>] [--fail-on-http-error] [--report <new-file>] [--json]
@@ -173,7 +174,7 @@ The following are **not implemented yet**:
 - **Requests:** OAuth 2.0, Digest, and AWS SigV4 auth; proxy and client-certificate configuration.
 - **Protocols:** GraphQL tooling, WebSocket, gRPC, and SSE.
 - **Automation:** scripted tests and full collection runners. Fastman supports declarative request chains with checks and captures, and will never execute JavaScript.
-- **Data:** request history and streaming for large responses.
+- **Data:** request history; unbounded streaming display in the response viewer (responses up to 512 MiB can be streamed to a file via **Download…** or `send --output`; see [RESPONSES.md](RESPONSES.md)).
 - **Distribution:** installers, publisher signing, and an automatic updater.
 
 ## Repository layout

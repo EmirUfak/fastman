@@ -35,6 +35,7 @@ use gpui_kit::*;
 use std::{
     cell::Cell,
     collections::{HashMap, HashSet},
+    path::PathBuf,
     rc::Rc,
     sync::Arc,
 };
@@ -2776,10 +2777,47 @@ impl WorkspaceView {
     }
 
     pub(super) fn send(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        self.send_to(None, window, cx);
+    }
+
+    pub(super) fn choose_response_download(&mut self, cx: &mut Context<Self>) {
+        let project_id = self.current().id.clone();
+        let request_id = self.selected_id.clone();
+        let generation = self.run_generation;
+        let directory = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let chosen = cx.prompt_for_new_path(&directory, Some("response.bin"));
+        cx.spawn(async move |this, cx| {
+            let result = chosen.await;
+            _ = this.update(cx, |view, cx| {
+                if view.run_generation != generation
+                    || view.current().id != project_id
+                    || view.selected_id != request_id
+                {
+                    return;
+                }
+                match result {
+                    Ok(Ok(Some(path))) => view.send_to(Some(path), None, cx),
+                    Ok(Ok(None)) => {}
+                    _ => view.set_status("Could not open the download file picker", true, cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn send_to(
+        &mut self,
+        destination: Option<PathBuf>,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         let expected_run_gen = self.run_generation;
+        let request_id = self.selected_id.clone();
         self.flush_current_project_then("Cannot send", window, cx, move |view, _, cx| {
-            if view.run_generation == expected_run_gen {
-                view.perform_send(cx);
+            if view.run_generation == expected_run_gen
+                && (destination.is_none() || view.selected_id == request_id)
+            {
+                view.perform_send(destination, cx);
             }
         });
     }
@@ -2800,7 +2838,7 @@ impl WorkspaceView {
         Ok(())
     }
 
-    fn perform_send(&mut self, cx: &mut Context<Self>) {
+    fn perform_send(&mut self, destination: Option<PathBuf>, cx: &mut Context<Self>) {
         let Some(request) = self.current_request().cloned() else {
             return;
         };
@@ -2817,8 +2855,14 @@ impl WorkspaceView {
             return;
         }
         self.in_flight_request_id = Some(request_id.clone());
+        let is_download = destination.is_some();
+        let action = if is_download {
+            "Downloading"
+        } else {
+            "Sending"
+        };
         self.set_status(
-            format!("Sending {} {}…", request.method, sent_url),
+            format!("{action}: {} {}…", request.method, sent_url),
             false,
             cx,
         );
@@ -2827,6 +2871,18 @@ impl WorkspaceView {
         let engine = self.engine.as_ref().expect("engine initialized").clone();
         let runtime = self.runtime.as_ref().expect("runtime initialized");
         let handle = runtime.spawn(async move {
+            if let Some(path) = destination {
+                return engine
+                    .download(&request, &resolved, &path)
+                    .await
+                    .map(|bytes| {
+                        (
+                            None,
+                            SharedString::from(format!("Saved {bytes} decoded bytes")),
+                        )
+                    })
+                    .map_err(|error| (None, error.to_string()));
+            }
             match engine.send_for_display(&request, &resolved).await {
                 Ok(response) => {
                     let status_line = SharedString::from(format!(
@@ -2834,15 +2890,18 @@ impl WorkspaceView {
                         response.status,
                         response.reason,
                         crate::response_view::format_duration(response.elapsed_ms),
-                        crate::response_view::format_bytes(response.bytes_received),
+                        response.size_summary(),
                     ));
                     let entry = ResponseCacheEntry::from_response(response, sent_method, sent_url);
-                    Ok((entry, status_line))
+                    Ok((Some(entry), status_line))
                 }
-                Err(error) => Err(ResponseCacheEntry::from_error(
+                Err(error) => Err((
+                    Some(ResponseCacheEntry::from_error(
+                        error.to_string(),
+                        sent_method,
+                        sent_url,
+                    )),
                     error.to_string(),
-                    sent_method,
-                    sent_url,
                 )),
             }
         });
@@ -2857,27 +2916,37 @@ impl WorkspaceView {
                 view.in_flight_request_id = None;
                 match result {
                     Ok(Ok((entry, status_line))) => {
-                        view.responses.insert(request_id, entry);
-                        view.refresh_response_search_matches(cx);
-                        view.reset_response_scroll();
+                        if let Some(entry) = entry {
+                            view.responses.insert(request_id, entry);
+                            view.refresh_response_search_matches(cx);
+                            view.reset_response_scroll();
+                        }
                         view.set_status(status_line, false, cx);
                     }
-                    Ok(Err(entry)) => {
-                        view.responses.insert(request_id, entry);
-                        view.refresh_response_search_matches(cx);
-                        view.set_status("Request failed", true, cx);
+                    Ok(Err((entry, error_msg))) => {
+                        if let Some(entry) = entry {
+                            view.responses.insert(request_id, entry);
+                            view.refresh_response_search_matches(cx);
+                            view.set_status("Request failed", true, cx);
+                        } else {
+                            view.set_status(format!("Download failed: {error_msg}"), true, cx);
+                        }
                     }
                     Err(error) => {
-                        view.responses.insert(
-                            request_id,
-                            ResponseCacheEntry::from_error(
-                                error.to_string(),
-                                sent_method_fallback,
-                                sent_url_fallback,
-                            ),
-                        );
-                        view.refresh_response_search_matches(cx);
-                        view.set_status("Request interrupted", true, cx);
+                        if !is_download {
+                            view.responses.insert(
+                                request_id,
+                                ResponseCacheEntry::from_error(
+                                    error.to_string(),
+                                    sent_method_fallback,
+                                    sent_url_fallback,
+                                ),
+                            );
+                            view.refresh_response_search_matches(cx);
+                            view.set_status("Request interrupted", true, cx);
+                        } else {
+                            view.set_status("Download interrupted", true, cx);
+                        }
                     }
                 }
                 cx.notify();
@@ -3506,6 +3575,128 @@ mod tests {
                 })
                 .unwrap();
             });
+        });
+    }
+
+    #[test]
+    fn send_and_download_use_safe_preview_and_exact_file_bytes() {
+        run_view_test(|| {
+            use std::io::{Read as _, Write as _};
+            use std::time::{Duration, Instant};
+
+            const BODY: &[u8] = b"\xffdesktop-binary-canary";
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let root = tempfile::tempdir().unwrap();
+            let store = ProjectStore::at(root.path());
+            let mut project = store.create("Response fixture").unwrap();
+            let mut request = ApiRequest::new(
+                "GET",
+                "Binary",
+                format!("http://{}", listener.local_addr().unwrap()),
+            );
+            request.auth = fastman_core::Auth::Bearer {
+                token: "{{token}}".into(),
+            };
+            project
+                .variables
+                .insert("token".into(), "desktop-binary-canary".into());
+            project.collections[0].requests.push(request);
+            store.save(&project).unwrap();
+
+            let fixture = std::thread::spawn(move || {
+                for _ in 0..2 {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let mut request = Vec::new();
+                    while !request.ends_with(b"\r\n\r\n") {
+                        let mut byte = [0];
+                        stream.read_exact(&mut byte).unwrap();
+                        request.extend(byte);
+                    }
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        BODY.len()
+                    )
+                    .unwrap();
+                    stream.write_all(BODY).unwrap();
+                }
+            });
+
+            let mut cx = TestAppContext::single();
+            cx.update(gpui_kit::init);
+            let (window, view) = cx
+                .update(|cx| {
+                    gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                        cx.new(|cx| WorkspaceView::with_store(store, window, cx).unwrap())
+                    })
+                })
+                .unwrap();
+            cx.update_window(window, |_, window, cx| {
+                view.update(cx, |view, cx| view.send(Some(window), cx));
+            })
+            .unwrap();
+
+            let wait_for_response = || {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    cx.run_until_parked();
+                    if cx.read(|cx| view.read(cx).in_flight_request_id.is_none()) {
+                        break;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "fixture request did not complete"
+                    );
+                    std::thread::yield_now();
+                }
+            };
+            wait_for_response();
+            cx.read(|cx| {
+                let entry = view.read(cx).active_response_entry().unwrap();
+                let response = entry.response.as_ref().unwrap();
+                assert_eq!(response.raw_body.as_ref(), "<REDACTED>");
+                assert!(response.pretty_body.is_none());
+            });
+
+            cx.update(|cx| view.update(cx, |view, cx| view.choose_response_download(cx)));
+            assert!(cx.did_prompt_for_new_path());
+            let file = root.path().join("response.bin");
+            cx.simulate_new_path_selection(|_| Some(file.clone()));
+            wait_for_response();
+            assert_eq!(std::fs::read(&file).unwrap(), BODY);
+            cx.read(|cx| {
+                let view = view.read(cx);
+                assert!(view.status.starts_with("Saved "));
+                let response = view
+                    .active_response_entry()
+                    .unwrap()
+                    .response
+                    .as_ref()
+                    .unwrap();
+                assert_eq!(response.raw_body.as_ref(), "<REDACTED>");
+            });
+
+            // A failed download (AlreadyExists) must preserve the prior response preview.
+            cx.update(|cx| view.update(cx, |view, cx| view.choose_response_download(cx)));
+            assert!(cx.did_prompt_for_new_path());
+            cx.simulate_new_path_selection(|_| Some(file));
+            wait_for_response();
+            cx.read(|cx| {
+                let view = view.read(cx);
+                assert!(
+                    view.status.starts_with("Download failed:"),
+                    "{}",
+                    view.status
+                );
+                let response = view
+                    .active_response_entry()
+                    .unwrap()
+                    .response
+                    .as_ref()
+                    .unwrap();
+                assert_eq!(response.raw_body.as_ref(), "<REDACTED>");
+            });
+            fixture.join().unwrap();
         });
     }
 

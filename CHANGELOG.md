@@ -8,12 +8,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Bounded response capture, binary-safe previews, and streaming downloads:** Separated decoded byte observation (up to 64 MiB) from in-memory capture (2 MiB) and display previews (48 KiB UTF-8 text or 256-byte hex). Added streaming HTTP 2xx downloads up to 512 MiB to new files via Desktop **Download…** and `fastman-cli send --output <new-file>` with atomic publication and cancellation cleanup. Documented in `RESPONSES.md`.
 - **Postman export and OpenAPI 3.0/3.1 import:** Added Postman v2.0/v2.1 import, redacted Postman v2.1 export (`export-collection` / Desktop context menu), and deterministic OpenAPI 3.0/3.1 JSON/YAML preview-and-save import (`import-openapi [--apply]` / Desktop **Import → OpenAPI**). Documented in `INTEROPERABILITY.md`.
 - **Native Windows and Linux release packaging:** Extended CI and tagged releases to build, test, and package both Windows x86_64 (`.exe` + license ZIP) and Linux x86_64 (`.tar.gz` with licenses), with SHA-256 sidecars verified before publishing.
 - **Streamed binary, file, and multipart uploads:** Added shared `bytes`, `file`, and `multipart` request bodies across Desktop, CLI, and chains with `FASTMAN_UPLOAD_DIR` / `FASTMAN_UPLOAD_ORIGIN` approval, 64 KiB chunked streaming, and framing/metadata checks.
 - **CLI workflow validation and machine-readable reports:** Added `fastman-cli chain validate`, `--timeout-ms`, Ctrl-C cancellation, schema-versioned `--json` reports, and atomic `--report <new-file>` output.
 - **Desktop chain debugger:** Added pause/resume at step boundaries, queued and cancelled states, capture types, opt-in in-memory response excerpts, and editor validation/duplication.
 - **Deterministic response assertions:** Added status ranges, header presence, JSON Pointer existence/type/numeric/substring checks, body-size checks, per-step `continue_on_failure` without publishing failed captures, and `chain run --fail-on-http-error` (exit code 4).
+
+### Changed
+- **CLI `send` stdout format (breaking):** `fastman-cli send` now reports header/body timing and decoded vs captured byte counts, and bounds stdout (including `--raw`) to the 48 KiB text / 256-byte hex preview. Use `fastman-cli send --output <new-file>` to save complete response bodies.
 
 ### Fixed
 - Responses of exactly 2 MiB are no longer reported as truncated.

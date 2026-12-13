@@ -215,7 +215,11 @@ pub enum ChainFailure {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ChainResponsePreview {
     pub status: u16,
-    pub bytes_received: usize,
+    /// Legacy report key: captured bytes, after automatic content decoding.
+    #[serde(rename = "bytes_received")]
+    pub captured_bytes: usize,
+    pub decoded_bytes_observed: usize,
+    pub transfer_limited: bool,
     pub truncated: bool,
 }
 
@@ -535,7 +539,9 @@ pub async fn run_chain_controlled<BeforeStep: Future<Output = ()>>(
                     Ok(response) => {
                         preview = Some(ChainResponsePreview {
                             status: response.status,
-                            bytes_received: response.bytes_received,
+                            captured_bytes: response.captured_bytes,
+                            decoded_bytes_observed: response.decoded_bytes_observed,
+                            transfer_limited: response.transfer_limited,
                             truncated: response.truncated,
                         });
                         let status = response.status;
@@ -1007,7 +1013,9 @@ mod tests {
             report[1].response,
             Some(ChainResponsePreview {
                 status: 200,
-                bytes_received: 2 * 1024 * 1024,
+                captured_bytes: 2 * 1024 * 1024,
+                decoded_bytes_observed: "fixture-secret".len() * 200_000,
+                transfer_limited: false,
                 truncated: true,
             })
         );

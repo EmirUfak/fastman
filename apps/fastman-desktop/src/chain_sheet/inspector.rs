@@ -1180,10 +1180,13 @@ impl ChainSheet {
             .pb_3()
             .text_xs()
             .child(format!(
-                "Response: {} bytes{}",
-                response.bytes_received,
-                if response.truncated {
-                    " (truncated)"
+                "Response: {} decoded bytes observed · {} captured{}",
+                response.decoded_bytes_observed,
+                response.captured_bytes,
+                if response.transfer_limited {
+                    " (transfer limit reached)"
+                } else if response.truncated {
+                    " (capture truncated)"
                 } else {
                     ""
                 }

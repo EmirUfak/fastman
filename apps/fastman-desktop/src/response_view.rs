@@ -1,9 +1,9 @@
 use crate::response_body_view::{
-    CodeLines, HighlightedLine, MAX_HIGHLIGHTED_JSON_LINES, MAX_PRETTY_JSON_SOURCE_BYTES,
-    precompute_json_lines, precompute_plain_lines, render_virtual_code_lines,
+    CodeLines, HighlightedLine, MAX_HIGHLIGHTED_JSON_LINES, precompute_json_lines,
+    precompute_plain_lines, render_virtual_code_lines,
 };
 use crate::theme::{brand_accent, count_pill, status_badge, svg_icon, tab_icon};
-use fastman_core::HttpResponse;
+use fastman_core::{HttpResponse, http::MAX_TEXT_PREVIEW_BYTES};
 use gpui_kit::component::{
     ActiveTheme as _, Sizable as _, WindowExt as _,
     alert::Alert,
@@ -346,16 +346,6 @@ impl Render for ResponseSettingsDialogView {
     }
 }
 
-pub(super) fn format_bytes(bytes: usize) -> String {
-    if bytes < 1024 {
-        format!("{bytes} B")
-    } else if bytes < 1024 * 1024 {
-        format!("{:.1} KB", bytes as f64 / 1024.0)
-    } else {
-        format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0))
-    }
-}
-
 pub(super) fn format_duration(ms: u128) -> String {
     if ms < 1000 {
         format!("{ms} ms")
@@ -366,13 +356,13 @@ pub(super) fn format_duration(ms: u128) -> String {
 
 pub(super) fn format_timing_breakdown(
     ttfb_ms: u128,
-    download_ms: u128,
+    body_read_ms: u128,
     elapsed_ms: u128,
 ) -> String {
     format!(
-        "TTFB {} · Download {} · Total {}",
+        "Headers {} · Body read {} · Total {}",
         format_duration(ttfb_ms),
-        format_duration(download_ms),
+        format_duration(body_read_ms),
         format_duration(elapsed_ms),
     )
 }
@@ -383,7 +373,7 @@ pub(super) struct PrecomputedResponse {
     reason: SharedString,
     timing_label: SharedString,
     size_label: SharedString,
-    truncated: bool,
+    preview_notice: Option<&'static str>,
     final_url: SharedString,
     pub(super) raw_body: SharedString,
     pub(super) pretty_body: Option<SharedString>,
@@ -456,26 +446,57 @@ impl ResponseCache {
     }
 }
 
+fn pretty_json(text: &str) -> Option<String> {
+    const MAX_PRETTY_BYTES: usize = 512 * 1024;
+    struct PrettyBuffer(Vec<u8>);
+
+    impl std::io::Write for PrettyBuffer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if self.0.len() + bytes.len() > MAX_PRETTY_BYTES {
+                return Err(std::io::Error::other(
+                    "formatted JSON exceeds preview limit",
+                ));
+            }
+            self.0.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    // serde_json's default recursion limit bounds nesting.
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    let mut output = PrettyBuffer(Vec::new());
+    serde_json::to_writer_pretty(&mut output, &value).ok()?;
+    let text = String::from_utf8(output.0).ok()?;
+    (text.lines().nth(MAX_HIGHLIGHTED_JSON_LINES).is_none()).then_some(text)
+}
+
 impl ResponseCacheEntry {
     pub(super) fn from_response(
         response: HttpResponse,
         sent_method: impl Into<SharedString>,
         sent_url: impl Into<SharedString>,
     ) -> Self {
-        let mut pretty_body = (response.body.len() <= MAX_PRETTY_JSON_SOURCE_BYTES)
-            .then(|| {
-                serde_json::from_str::<serde_json::Value>(&response.body)
-                    .ok()
-                    .and_then(|v| serde_json::to_string_pretty(&v).ok())
-            })
-            .flatten();
-        if let Some(ref pretty) = pretty_body {
-            let too_many_lines = pretty.lines().nth(MAX_HIGHLIGHTED_JSON_LINES).is_some();
-            if pretty.len() > 2 * 1024 * 1024 || too_many_lines {
-                pretty_body = None;
-            }
-        }
-        let raw_lines = Arc::new(precompute_plain_lines(&response.body));
+        let preview = response.body_preview(MAX_TEXT_PREVIEW_BYTES);
+        let preview_notice = if response.transfer_limited {
+            Some("Transfer limit reached")
+        } else if response.truncated {
+            Some("Capture truncated")
+        } else if preview.truncated {
+            Some("Preview truncated")
+        } else {
+            None
+        };
+        let pretty_body = if !preview.truncated {
+            pretty_json(&preview.text)
+        } else {
+            None
+        };
+        let raw_body = preview.text.into_owned();
+        let raw_lines = Arc::new(precompute_plain_lines(&raw_body));
         let pretty_lines = pretty_body
             .as_deref()
             .map(precompute_json_lines)
@@ -491,6 +512,7 @@ impl ResponseCacheEntry {
             .map(HighlightedLine::char_len)
             .max()
             .unwrap_or(0);
+        let size_label = SharedString::from(response.size_summary());
         let cookies = Arc::new(parse_cookies(&response));
         let headers: Arc<Vec<(SharedString, SharedString)>> = Arc::new(
             response
@@ -499,7 +521,7 @@ impl ResponseCacheEntry {
                 .map(|(k, v)| (SharedString::from(k), SharedString::from(v)))
                 .collect(),
         );
-        let approx_bytes = response.body.len()
+        let approx_bytes = raw_body.len() * 2
             + pretty_body.as_ref().map_or(0, String::len)
             + raw_lines.len() * 32
             + pretty_lines.len() * 64
@@ -511,13 +533,13 @@ impl ResponseCacheEntry {
                 reason: SharedString::from(response.reason),
                 timing_label: SharedString::from(format_timing_breakdown(
                     response.ttfb_ms,
-                    response.download_ms,
+                    response.body_read_ms,
                     response.elapsed_ms,
                 )),
-                size_label: SharedString::from(format_bytes(response.bytes_received)),
-                truncated: response.truncated,
+                size_label,
+                preview_notice,
                 final_url: SharedString::from(response.final_url),
-                raw_body: SharedString::from(response.body),
+                raw_body: SharedString::from(raw_body),
                 pretty_body: pretty_body.map(SharedString::from),
                 pretty_lines,
                 raw_lines,
@@ -722,7 +744,7 @@ impl WorkspaceView {
                                         cx,
                                     ))
                                     .child(meta_pill(None, resp.size_label.clone(), cx))
-                                    .when(resp.truncated, |row| {
+                                    .when_some(resp.preview_notice, |row, notice| {
                                         row.child(
                                             div()
                                                 .h(px(22.))
@@ -739,7 +761,7 @@ impl WorkspaceView {
                                                 .child(
                                                     svg_icon("icons/triangle-alert.svg").xsmall(),
                                                 )
-                                                .child("2 MiB cap"),
+                                                .child(notice),
                                         )
                                     })
                                     .when(self.response_tab == 0, |row| {
@@ -806,17 +828,32 @@ impl WorkspaceView {
                                         Clipboard::new("copy-response-body")
                                             .xsmall()
                                             .value(copy_text)
-                                            .tooltip("Copy response body")
+                                            .tooltip("Copy displayed response preview")
                                             .on_copied(|_, window, cx| {
                                                 window.push_notification(
                                                     Notification::success(
-                                                        "Response body copied to clipboard",
+                                                        "Response preview copied to clipboard",
                                                     ),
                                                     cx,
                                                 );
                                             }),
                                     )
                             }),
+                    )
+                    .when(
+                        self.selected_id.is_some() && self.in_flight_request_id.is_none(),
+                        |row| {
+                            row.child(
+                                Button::new("download-response")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Download…")
+                                    .tooltip("Send again and save unredacted bytes to a new file")
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.choose_response_download(cx);
+                                    })),
+                            )
+                        },
                     )
                     .child(
                         Button::new("response-settings")
@@ -1541,6 +1578,92 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    #[ignore = "run per fixture case under a peak-RSS tool"]
+    fn localhost_response_preview_performance() {
+        let case = std::env::var("FASTMAN_RESPONSE_FIXTURE").unwrap();
+        // Fork the fixture into a separate process so its payload is not in the sampled RSS.
+        let mut server = std::process::Command::new("python3")
+            .args([
+                "-c",
+                include_str!("../../../tools/response-fixture.py"),
+                &case,
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut port = String::new();
+        std::io::BufRead::read_line(
+            &mut std::io::BufReader::new(server.stdout.take().unwrap()),
+            &mut port,
+        )
+        .unwrap();
+        let url = format!("http://127.0.0.1:{}", port.trim());
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (entry, prepare) = runtime
+            .block_on(runtime.spawn(async move {
+                let response = fastman_core::HttpEngine::new()
+                    .unwrap()
+                    .send_for_display(
+                        &fastman_core::ApiRequest::new("GET", "fixture", &url),
+                        &fastman_core::ResolvedVariables::default(),
+                    )
+                    .await
+                    .unwrap();
+                let start = std::time::Instant::now();
+                let entry = ResponseCacheEntry::from_response(response, "GET", url);
+                (entry, start.elapsed())
+            }))
+            .unwrap();
+        assert!(server.wait().unwrap().success());
+        let response = entry.response.unwrap();
+        if case == "small" {
+            assert_eq!(response.raw_body.as_ref(), "café ✓");
+        }
+        let mut cx = TestAppContext::single();
+        cx.update(gpui_kit::init);
+        struct Probe(CodeLines);
+        impl Render for Probe {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                render_virtual_code_lines(
+                    self.0.clone(),
+                    false,
+                    "",
+                    &UniformListScrollHandle::new(),
+                    &ScrollHandle::new(),
+                    0,
+                    cx,
+                )
+            }
+        }
+        let lines = if response.pretty_body.is_some() {
+            CodeLines::Json(response.pretty_lines)
+        } else {
+            CodeLines::Plain(response.raw_lines)
+        };
+        let (_, vcx) = cx.add_window_view(|_, _| Probe(lines));
+        vcx.simulate_resize(size(px(900.), px(650.)));
+        let mut frames = Vec::new();
+        for _ in 0..30 {
+            let start = std::time::Instant::now();
+            vcx.update(|window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            });
+            frames.push(start.elapsed());
+        }
+        frames.sort_unstable();
+        println!(
+            "{case}: worker prepare {prepare:?}, draw p95 {:?}",
+            frames[28]
+        );
+    }
+
+    #[::core::prelude::v1::test]
     fn response_cache_evicts_oldest_entries_beyond_count_limit() {
         let mut cache = ResponseCache::default();
         for i in 0..(MAX_CACHED_RESPONSES + 2) {
@@ -1576,11 +1699,11 @@ mod tests {
     fn timing_breakdown_formats_ttfb_download_and_total() {
         assert_eq!(
             format_timing_breakdown(42, 8, 50),
-            "TTFB 42 ms · Download 8 ms · Total 50 ms"
+            "Headers 42 ms · Body read 8 ms · Total 50 ms"
         );
         assert_eq!(
             format_timing_breakdown(250, 1250, 1500),
-            "TTFB 250 ms · Download 1.25 s · Total 1.50 s"
+            "Headers 250 ms · Body read 1.25 s · Total 1.50 s"
         );
 
         let entry = ResponseCacheEntry::from_response(
@@ -1588,20 +1711,24 @@ mod tests {
                 status: 200,
                 reason: "OK".into(),
                 ttfb_ms: 15,
-                download_ms: 5,
+                body_read_ms: 5,
                 elapsed_ms: 20,
                 final_url: "https://api.example.com/health".into(),
                 headers: Vec::new(),
-                body: "ok".into(),
-                bytes_received: 2,
+                body: b"ok".to_vec(),
+                captured_bytes: 2,
+                decoded_bytes_observed: 2,
                 truncated: false,
+                transfer_limited: false,
+                content_type: None,
+                charset: None,
             },
             SharedString::new_static("GET"),
             SharedString::new_static("https://api.example.com/health"),
         );
         assert_eq!(
             entry.response.unwrap().timing_label.as_ref(),
-            "TTFB 15 ms · Download 5 ms · Total 20 ms"
+            "Headers 15 ms · Body read 5 ms · Total 20 ms"
         );
     }
 }

@@ -9,7 +9,7 @@ use std::path::Path;
 
 fn usage() {
     eprintln!(
-        "Fastman CLI v{}\n\n  fastman-cli list\n  fastman-cli import-collection [--strip-secrets | --allow-plaintext-secrets] <export.json>\n  fastman-cli import-openapi [--apply] <spec.json|spec.yaml>\n  fastman-cli export-collection <project-id> [collection-id]\n  fastman-cli send [--raw] [--env <name-or-id>] <project-id> <request-id>\n  fastman-cli chain list --project <id> [--workspace <id>] [--json]\n  fastman-cli chain validate --project <id> --chain <id> --origin <origin> [--workspace <id>] [--trust-origin <origin>]... [--env <name-or-id>] [--json]\n  fastman-cli chain run --project <id> --chain <id> --origin <origin> [--workspace <id>] [--trust-origin <origin>]... [--env <name-or-id>] [--timeout-ms <0..300000>] [--fail-on-http-error] [--report <new-file>] [--json]\n  fastman-cli --version\n  fastman-cli --help\n\nimport-openapi previews by default; --apply saves a new project.\nexport-collection writes Postman v2.1 JSON to stdout.\n\n--fail-on-http-error: fail on HTTP 4xx/5xx unless explicitly asserted.\nChain exit codes: 0 passed, 2 configuration/policy, 3 transport/timeout/cancellation, 4 assertion/HTTP status policy, 5 capture/missing dependency.\nProject data: FASTMAN_HOME or the OS local data directory /fastman",
+        "Fastman CLI v{}\n\n  fastman-cli list\n  fastman-cli import-collection [--strip-secrets | --allow-plaintext-secrets] <export.json>\n  fastman-cli import-openapi [--apply] <spec.json|spec.yaml>\n  fastman-cli export-collection <project-id> [collection-id]\n  fastman-cli send [--raw | --output <new-file>] [--env <name-or-id>] <project-id> <request-id>\n  fastman-cli chain list --project <id> [--workspace <id>] [--json]\n  fastman-cli chain validate --project <id> --chain <id> --origin <origin> [--workspace <id>] [--trust-origin <origin>]... [--env <name-or-id>] [--json]\n  fastman-cli chain run --project <id> --chain <id> --origin <origin> [--workspace <id>] [--trust-origin <origin>]... [--env <name-or-id>] [--timeout-ms <0..300000>] [--fail-on-http-error] [--report <new-file>] [--json]\n  fastman-cli --version\n  fastman-cli --help\n\nimport-openapi previews by default; --apply saves a new project.\nexport-collection writes Postman v2.1 JSON to stdout.\n--output streams a successful response to a new file (unredacted, up to 512 MiB after decoding).\n\n--fail-on-http-error: fail on HTTP 4xx/5xx unless explicitly asserted.\nChain exit codes: 0 passed, 2 configuration/policy, 3 transport/timeout/cancellation, 4 assertion/HTTP status policy, 5 capture/missing dependency.\nProject data: FASTMAN_HOME or the OS local data directory /fastman",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -191,11 +191,32 @@ async fn main() -> Result<()> {
         }
         "send" => {
             let mut raw_output = false;
+            let mut output_path = None;
             let mut env_selector: Option<String> = None;
             let mut positional = Vec::new();
             while let Some(arg) = args.next() {
                 match arg.as_str() {
                     "--raw" => raw_output = true,
+                    "--output" => {
+                        if output_path.is_some() {
+                            bail!("--output cannot be specified more than once");
+                        }
+                        let value = args
+                            .next()
+                            .filter(|value| !value.starts_with("--") && !value.trim().is_empty())
+                            .context("Missing path after --output")?;
+                        output_path = Some(value);
+                    }
+                    s if s.starts_with("--output=") => {
+                        if output_path.is_some() {
+                            bail!("--output cannot be specified more than once");
+                        }
+                        let value = &s["--output=".len()..];
+                        if value.trim().is_empty() {
+                            bail!("--output path cannot be empty");
+                        }
+                        output_path = Some(value.to_owned());
+                    }
                     "--env" => {
                         let value = args
                             .next()
@@ -215,6 +236,9 @@ async fn main() -> Result<()> {
                     s if s.starts_with('-') => bail!("Unknown option for send: {s}"),
                     _ => positional.push(arg),
                 }
+            }
+            if raw_output && output_path.is_some() {
+                bail!("--raw and --output cannot be combined");
             }
             let mut pos_iter = positional.into_iter();
             let id = pos_iter.next().context("Missing project ID")?;
@@ -245,25 +269,49 @@ async fn main() -> Result<()> {
             let secret_store = OsSecretStore::default();
             let resolved = project.resolve_variables(selected_env_id, &secret_store);
             let engine = HttpEngine::new()?;
+            if let Some(path) = output_path.as_deref() {
+                let bytes = tokio::select! {
+                    biased;
+                    signal = tokio::signal::ctrl_c() => {
+                        signal.context("Could not listen for Ctrl-C")?;
+                        bail!("Download cancelled");
+                    }
+                    result = engine.download(request, &resolved, Path::new(path)) => result?,
+                };
+                println!("Saved {bytes} decoded bytes");
+                return Ok(());
+            }
             let result = if raw_output {
                 engine.send_with_secrets(request, &resolved).await?
             } else {
                 engine.send_for_display(request, &resolved).await?
             };
+            let preview = result.body_preview(fastman_core::http::MAX_TEXT_PREVIEW_BYTES);
             let body_out = if raw_output {
-                result.body
+                preview.text
             } else {
-                sanitize_terminal_body(&result.body)
+                sanitize_terminal_body(&preview.text).into()
             };
             println!(
-                "HTTP {} {} · {} ms (TTFB {} ms · download {} ms) · {} bytes{}\n{}",
+                "HTTP {} {} · {} ms (headers {} ms · body read {} ms) · {}{}{}\n{}",
                 result.status,
                 sanitize_terminal_line(&result.reason),
                 result.elapsed_ms,
                 result.ttfb_ms,
-                result.download_ms,
-                result.bytes_received,
-                if result.truncated { " (truncated)" } else { "" },
+                result.body_read_ms,
+                result.size_summary(),
+                if result.transfer_limited {
+                    " (transfer limit reached)"
+                } else if result.truncated {
+                    " (capture truncated)"
+                } else {
+                    ""
+                },
+                if preview.truncated {
+                    " (preview truncated)"
+                } else {
+                    ""
+                },
                 body_out
             );
         }

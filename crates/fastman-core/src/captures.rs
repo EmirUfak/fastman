@@ -130,7 +130,7 @@ pub(crate) fn extract_captures(
                 }
                 if json.is_none() {
                     json = Some(
-                        serde_json::from_str::<Value>(&response.body)
+                        serde_json::from_slice::<Value>(&response.body)
                             .map_err(|_| failure(CaptureError::MalformedJson))?,
                     );
                 }
@@ -198,13 +198,17 @@ mod tests {
             status: 200,
             reason: "OK".into(),
             ttfb_ms: 5,
-            download_ms: 20,
+            body_read_ms: 20,
             elapsed_ms: 25,
             final_url: "https://example.com/login".into(),
             headers: vec![("x-token".into(), "fixture-token".into())],
-            bytes_received: body.len(),
-            body,
+            decoded_bytes_observed: body.len(),
+            captured_bytes: body.len(),
+            body: body.into_bytes(),
             truncated: false,
+            transfer_limited: false,
+            content_type: None,
+            charset: None,
         };
         (step, response)
     }
@@ -227,7 +231,7 @@ mod tests {
         }
         let body = serde_json::to_string(&Value::Object(fields)).unwrap();
         let (_, mut response) = login();
-        response.body = body;
+        response.body = body.into_bytes();
         assert!(matches!(
             capture_step_response(&step, &response),
             Err(CaptureFailure::Extraction {
@@ -257,7 +261,7 @@ mod tests {
     #[test]
     fn returns_no_partial_values_on_failure() {
         let (mut step, mut response) = login();
-        response.body = "{}".into();
+        response.body = "{}".as_bytes().to_vec();
         assert_eq!(
             capture_step_response(&step, &response).err(),
             Some(CaptureFailure::Extraction {
@@ -279,7 +283,7 @@ mod tests {
     fn optional_capture_still_requires_readable_json() {
         let (mut step, mut response) = login();
         step.captures.drain(..3);
-        response.body = "{".into();
+        response.body = "{".as_bytes().to_vec();
         for (truncated, reason) in [
             (false, CaptureError::MalformedJson),
             (true, CaptureError::TruncatedBody),

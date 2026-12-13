@@ -82,7 +82,7 @@ async fn localhost_request_latency() {
             let response = engine.send(&request, &variables).await.unwrap();
             let elapsed = started.elapsed();
             assert_eq!(response.status, 200);
-            assert_eq!(response.bytes_received, size);
+            assert_eq!(response.decoded_bytes_observed, size);
             assert!(!response.truncated);
             if iteration >= WARMUP {
                 samples.push(elapsed);

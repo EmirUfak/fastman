@@ -17,12 +17,20 @@ use reqwest::{
 use std::{
     borrow::Cow,
     collections::BTreeMap,
-    fmt,
+    fmt::{self, Write as _},
+    io,
+    path::Path,
     sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 
-const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+use tokio::io::AsyncWriteExt as _;
+
+const MAX_CAPTURE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_TRANSFER_BYTES: usize = 64 * 1024 * 1024;
+const MAX_DOWNLOAD_BYTES: usize = 512 * 1024 * 1024;
+pub const MAX_TEXT_PREVIEW_BYTES: usize = 48 * 1024;
+const MAX_HEX_PREVIEW_BYTES: usize = 256;
 use crate::template::MAX_INTERPOLATED_BYTES;
 const MAX_REDIRECT_HOPS: usize = 10;
 
@@ -40,6 +48,10 @@ pub enum HttpError {
     InvalidChainOrigin,
     ChainDestination,
     Upload(&'static str),
+    DownloadFile(io::Error),
+    DownloadStatus(u16),
+    DownloadLimit,
+    DownloadTimeout,
     Transport(reqwest::Error),
 }
 
@@ -67,6 +79,13 @@ impl fmt::Display for HttpError {
                 f.write_str("request destination is not allowed in this chain session")
             }
             Self::Upload(reason) => write!(f, "Invalid request body: {reason}"),
+            Self::DownloadFile(err) => write!(f, "Cannot save download: {err}"),
+            Self::DownloadStatus(status) => write!(
+                f,
+                "Download requires a successful HTTP response (got {status})"
+            ),
+            Self::DownloadLimit => f.write_str("Download exceeds the 512 MiB decoded body limit"),
+            Self::DownloadTimeout => f.write_str("Download timed out"),
             Self::Transport(err) => write!(f, "HTTP request failed: {err}"),
         }
     }
@@ -92,13 +111,76 @@ pub struct HttpResponse {
     pub status: u16,
     pub reason: String,
     pub ttfb_ms: u128,
-    pub download_ms: u128,
+    pub body_read_ms: u128,
     pub elapsed_ms: u128,
     pub final_url: String,
     pub headers: Vec<(String, String)>,
-    pub body: String,
-    pub bytes_received: usize,
+    pub content_type: Option<String>,
+    pub charset: Option<String>,
+    /// Captured payload bytes, possibly redacted by `send_for_display`.
+    pub body: Vec<u8>,
+    /// Length of the captured payload before display redaction.
+    pub captured_bytes: usize,
+    /// Bytes delivered by reqwest after any automatic content decoding.
+    pub decoded_bytes_observed: usize,
+    /// The full body is not in the capture.
     pub truncated: bool,
+    /// The body read stopped before EOF because it crossed the transfer limit.
+    pub transfer_limited: bool,
+}
+
+pub struct BodyPreview<'a> {
+    pub text: Cow<'a, str>,
+    pub truncated: bool,
+}
+
+impl HttpResponse {
+    /// Build a bounded UTF-8 or hex preview from this response's capture.
+    pub fn body_preview(&self, max_text_bytes: usize) -> BodyPreview<'_> {
+        let text = match std::str::from_utf8(&self.body) {
+            Ok(text) => Some(text),
+            // A capture may end in the middle of a UTF-8 character.
+            Err(error) if self.truncated && error.error_len().is_none() => {
+                std::str::from_utf8(&self.body[..error.valid_up_to()]).ok()
+            }
+            Err(_) => None,
+        };
+        if let Some(text) = text {
+            let end = text
+                .floor_char_boundary(text.len().min(max_text_bytes.min(MAX_TEXT_PREVIEW_BYTES)));
+            return BodyPreview {
+                text: Cow::Borrowed(&text[..end]),
+                truncated: self.truncated || end < self.body.len(),
+            };
+        }
+        let end = self.body.len().min(MAX_HEX_PREVIEW_BYTES);
+        let mut hex = String::from("<non-UTF8 response: hex preview>");
+        for row in self.body[..end].chunks(16) {
+            hex.push('\n');
+            for (index, byte) in row.iter().enumerate() {
+                if index > 0 {
+                    hex.push(' ');
+                }
+                let _ = write!(hex, "{byte:02x}");
+            }
+        }
+        BodyPreview {
+            text: Cow::Owned(hex),
+            truncated: self.truncated || end < self.body.len(),
+        }
+    }
+
+    pub fn size_summary(&self) -> String {
+        let qualifier = if self.transfer_limited {
+            "at least "
+        } else {
+            ""
+        };
+        format!(
+            "{qualifier}{} decoded bytes observed · {} captured",
+            self.decoded_bytes_observed, self.captured_bytes,
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -193,6 +275,65 @@ pub struct HttpEngine {
 struct ChainSession {
     origins: Vec<Url>,
     cookies: Arc<Jar>,
+}
+
+struct DownloadTemp(Option<tempfile::TempPath>);
+
+impl DownloadTemp {
+    fn persist_noclobber(mut self, destination: &Path) -> Result<(), io::Error> {
+        let temp = self.0.take().expect("download temp path");
+        temp.persist_noclobber(destination)
+            .map_err(|error| error.error)
+    }
+}
+
+impl Drop for DownloadTemp {
+    fn drop(&mut self) {
+        let Some(temp) = self.0.take() else {
+            return;
+        };
+        let path = temp.to_path_buf();
+        if temp.close().is_ok() {
+            return;
+        }
+        // On Windows, an in-flight async file write on the blocking pool can
+        // transiently hold the handle open when a download future is dropped.
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || {
+                for _ in 0..20 {
+                    match std::fs::remove_file(&path) {
+                        Ok(()) => break,
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => break,
+                        Err(_) => std::thread::sleep(Duration::from_millis(5)),
+                    }
+                }
+            });
+        }
+    }
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((triple >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(triple & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
 }
 
 impl HttpEngine {
@@ -295,7 +436,7 @@ impl HttpEngine {
         variables: &BTreeMap<String, String>,
     ) -> Result<HttpResponse, HttpError> {
         let empty_unresolved = BTreeMap::new();
-        self.send_inner(request, variables, &empty_unresolved, &[], false)
+        self.send_inner(request, variables, &empty_unresolved, &[], false, None)
             .await
     }
 
@@ -331,8 +472,70 @@ impl HttpEngine {
             &resolved.unresolved_secrets,
             &secret_values,
             redact_content,
+            None,
         )
         .await
+    }
+
+    /// Stream a successful response to a new file. Bytes are unredacted and
+    /// reflect reqwest's automatic content decoding. Dropping the future before
+    /// publication closes and removes the temporary file.
+    pub async fn download(
+        &self,
+        request: &ApiRequest,
+        resolved: &ResolvedVariables,
+        destination: &Path,
+    ) -> Result<usize, HttpError> {
+        let destination_buf = destination.to_path_buf();
+        let (file, temp_path) = tokio::task::spawn_blocking(move || {
+            match destination_buf.symlink_metadata() {
+                Ok(_) => {
+                    return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+                }
+                Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                    return Err(error);
+                }
+                Err(_) => {}
+            }
+            let parent = destination_buf
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            tempfile::Builder::new()
+                .prefix(".fastman-download-")
+                .tempfile_in(parent)
+                .map(tempfile::NamedTempFile::into_parts)
+        })
+        .await
+        .map_err(|error| HttpError::DownloadFile(io::Error::other(error)))?
+        .map_err(HttpError::DownloadFile)?;
+        // Declare temp guard before `output` so `output` drops before cleanup on cancellation.
+        let temp_guard = DownloadTemp(Some(temp_path));
+        let mut output = tokio::fs::File::from_std(file);
+        let secrets = resolved.secret_values();
+        let bytes = tokio::time::timeout(request_timeout(request), async {
+            let response = self
+                .send_inner(
+                    request,
+                    &resolved.values,
+                    &resolved.unresolved_secrets,
+                    &secrets,
+                    false,
+                    Some(&mut output),
+                )
+                .await?;
+            output.flush().await.map_err(HttpError::DownloadFile)?;
+            Ok::<_, HttpError>(response.decoded_bytes_observed)
+        })
+        .await
+        .map_err(|_| HttpError::DownloadTimeout)??;
+        drop(output);
+        let destination_buf = destination.to_path_buf();
+        tokio::task::spawn_blocking(move || temp_guard.persist_noclobber(&destination_buf))
+            .await
+            .map_err(|error| HttpError::DownloadFile(io::Error::other(error)))?
+            .map_err(HttpError::DownloadFile)?;
+        Ok(bytes)
     }
 
     pub(crate) fn resolve_url(
@@ -379,6 +582,7 @@ impl HttpEngine {
         unresolved_secrets: &BTreeMap<String, String>,
         secret_values: &[&str],
         redact_content: bool,
+        mut output: Option<&mut tokio::fs::File>,
     ) -> Result<HttpResponse, HttpError> {
         if !is_valid_http_method(&request.method) {
             return Err(HttpError::Method(request.method.clone()));
@@ -525,7 +729,7 @@ impl HttpEngine {
         }
         let upload_root = uploading.then(|| approved_root(&url)).transpose()?;
         let upload_client;
-        let timeout = Duration::from_millis(request.timeout_ms.clamp(100, 300_000));
+        let timeout = request_timeout(request);
         let client = if uploading {
             upload_client = Self::build_client(request.verify_tls, self.session.as_deref(), true)?;
             &upload_client
@@ -537,10 +741,10 @@ impl HttpEngine {
             let built = Self::build_client(false, self.session.as_deref(), false)?;
             self.insecure_client.get_or_init(|| built)
         };
-        let mut builder = client
-            .request(method, url)
-            .timeout(timeout)
-            .headers(header_map);
+        let mut builder = client.request(method, url).headers(header_map);
+        if output.is_none() {
+            builder = builder.timeout(timeout);
+        }
 
         builder = match &request.auth {
             Auth::None | Auth::ApiKeyQuery { .. } => builder,
@@ -548,6 +752,10 @@ impl HttpEngine {
                 let username = interpolate_resolved(username, variables, unresolved_secrets)?;
                 let password = interpolate_resolved(password, variables, unresolved_secrets)?;
                 let builder = builder.basic_auth(username.as_ref(), Some(password.as_ref()));
+                let encoded = encode_base64(format!("{username}:{password}").as_bytes());
+                if !encoded.is_empty() {
+                    credentials.push(encoded);
+                }
                 credentials.push(password.into_owned());
                 builder
             }
@@ -651,13 +859,16 @@ impl HttpEngine {
             .saturating_duration_since(started)
             .as_millis();
         let status = response.status();
+        if output.is_some() && !status.is_success() {
+            return Err(HttpError::DownloadStatus(status.as_u16()));
+        }
         let display_url = redact_url_secrets(response.url().as_str());
         let final_url = if url_contains_secret(&display_url, &display_secrets) {
             "<REDACTED>".to_owned()
         } else {
             display_url
         };
-        let headers = response
+        let headers: Vec<_> = response
             .headers()
             .iter()
             .map(|(k, v)| {
@@ -673,71 +884,85 @@ impl HttpEngine {
                 (k.to_string(), value.to_owned())
             })
             .collect();
-        let initial_capacity = response
-            .content_length()
-            .and_then(|len| usize::try_from(len).ok())
-            .map_or(8192, |len| len.min(MAX_RESPONSE_BYTES));
-        let mut received = Vec::with_capacity(initial_capacity);
-        let mut truncated = false;
+        let content_type = headers
+            .iter()
+            .find(|(name, value)| {
+                name == CONTENT_TYPE.as_str() && value != "<REDACTED>" && value != "<binary>"
+            })
+            .map(|(_, value)| value.clone());
+        let charset = content_type
+            .as_deref()
+            .and_then(|value| value.parse::<mime::Mime>().ok())
+            .and_then(|value| {
+                value
+                    .get_param(mime::CHARSET)
+                    .map(|param| param.as_str().to_owned())
+            });
+        let mut body = Vec::new();
+        let mut decoded_bytes_observed = 0;
+        let mut transfer_limited = false;
+        // reqwest's timeout covers headers and body. Its enabled decoders remove
+        // Content-Length for decoded responses; chunk lengths are not wire sizes.
         while let Some(chunk) = response
             .chunk()
             .await
             .map_err(|err| sanitize_reqwest_error(err, &display_secrets))?
         {
-            let remaining = MAX_RESPONSE_BYTES.saturating_sub(received.len());
-            if chunk.len() > remaining {
-                received.extend_from_slice(&chunk[..remaining]);
-                truncated = true;
+            decoded_bytes_observed += chunk.len();
+            if let Some(file) = &mut output {
+                if decoded_bytes_observed > MAX_DOWNLOAD_BYTES {
+                    return Err(HttpError::DownloadLimit);
+                }
+                file.write_all(&chunk)
+                    .await
+                    .map_err(HttpError::DownloadFile)?;
+                continue;
+            }
+            if decoded_bytes_observed > MAX_TRANSFER_BYTES {
+                transfer_limited = true;
                 break;
             }
-            received.extend_from_slice(&chunk);
+            let take = chunk.len().min(MAX_CAPTURE_BYTES - body.len());
+            let needed = body.len() + take;
+            if needed > body.capacity() {
+                let capacity = needed
+                    .max(body.capacity() * 2)
+                    .clamp(8192, MAX_CAPTURE_BYTES);
+                body.reserve_exact(capacity - body.len());
+            }
+            body.extend_from_slice(&chunk[..take]);
         }
         let body_finished = Instant::now();
-        let download_ms = body_finished
+        let body_read_ms = body_finished
             .saturating_duration_since(headers_received)
             .as_millis();
         let elapsed_ms = body_finished.saturating_duration_since(started).as_millis();
-        let bytes_received = received.len();
-        let body = String::from_utf8(received).unwrap_or_else(|e| {
-            format!(
-                "<non-UTF8 response: {} bytes>\n{}",
-                bytes_received,
-                hex_preview(e.as_bytes(), 80)
-            )
-        });
-        let body = if !redact_content || !contains_secret(&body, &display_secrets) {
-            body
-        } else if display_secrets
-            .iter()
-            .any(|secret| secret.contains('\n') && body.contains(secret))
-        {
-            "<REDACTED>".to_owned()
-        } else {
-            body.split_inclusive('\n')
-                .map(|line| {
-                    if !contains_secret(line, &display_secrets) {
-                        line
-                    } else if line.ends_with('\n') {
-                        "<REDACTED>\n"
-                    } else {
-                        "<REDACTED>"
-                    }
-                })
-                .collect()
-        };
+        let captured_bytes = body.len();
+        let truncated = decoded_bytes_observed > captured_bytes;
+        if redact_content && !display_secrets.is_empty() {
+            body = redact_response_body(body, &display_secrets);
+        }
         Ok(HttpResponse {
             status: status.as_u16(),
             reason: status.canonical_reason().unwrap_or("").to_owned(),
             ttfb_ms,
-            download_ms,
+            body_read_ms,
             elapsed_ms,
             final_url,
             headers,
+            content_type,
+            charset,
             body,
-            bytes_received,
+            captured_bytes,
+            decoded_bytes_observed,
             truncated,
+            transfer_limited,
         })
     }
+}
+
+fn request_timeout(request: &ApiRequest) -> Duration {
+    Duration::from_millis(request.timeout_ms.clamp(100, 300_000))
 }
 
 fn contains_secret(text: &str, secrets: &[&str]) -> bool {
@@ -746,13 +971,41 @@ fn contains_secret(text: &str, secrets: &[&str]) -> bool {
         .any(|secret| !secret.is_empty() && text.contains(secret))
 }
 
-fn hex_preview(bytes: &[u8], limit: usize) -> String {
-    bytes
+fn redact_response_body(body: Vec<u8>, secrets: &[&str]) -> Vec<u8> {
+    let Ok(text) = std::str::from_utf8(&body) else {
+        // Check original bytes before any caller can turn them into hex.
+        if body
+            .utf8_chunks()
+            .any(|chunk| contains_secret(chunk.valid(), secrets))
+        {
+            return b"<REDACTED>".to_vec();
+        }
+        return body;
+    };
+    if !contains_secret(text, secrets) {
+        return body;
+    }
+    if secrets
         .iter()
-        .take(limit)
-        .map(|b| format!("{b:02x}"))
-        .collect::<Vec<_>>()
-        .join(" ")
+        .any(|secret| secret.contains('\n') && text.contains(secret))
+    {
+        return b"<REDACTED>".to_vec();
+    }
+    let mut redacted = String::new();
+    for line in text.split_inclusive('\n') {
+        let replacement = if !contains_secret(line, secrets) {
+            line
+        } else if line.ends_with('\n') {
+            "<REDACTED>\n"
+        } else {
+            "<REDACTED>"
+        };
+        if redacted.len() + replacement.len() > MAX_CAPTURE_BYTES {
+            return b"<REDACTED>".to_vec();
+        }
+        redacted.push_str(replacement);
+    }
+    redacted.into_bytes()
 }
 
 type ExpandedPairs<'a> = Vec<(Cow<'a, str>, Cow<'a, str>)>;
@@ -907,7 +1160,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status, 200);
-        assert_eq!(response.body, "ok");
+        assert_eq!(response.body, b"ok");
         assert!(response.final_url.contains("check=yes"));
         task.await.unwrap();
     }
@@ -1093,7 +1346,7 @@ mod tests {
             .send_for_display(&request, &ResolvedVariables::default())
             .await
             .unwrap();
-        assert_eq!(response.body, "ok\n<REDACTED>\n<REDACTED>\n");
+        assert_eq!(response.body, b"ok\n<REDACTED>\n<REDACTED>\n");
         for name in ["x-echo", "set-cookie"] {
             assert!(
                 response
@@ -1203,7 +1456,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status, 200);
-        assert_eq!(response.body, "done");
+        assert_eq!(response.body, b"done");
         task.await.unwrap();
     }
 
@@ -1232,16 +1485,16 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status, 200);
-        assert_eq!(response.body, "payload");
+        assert_eq!(response.body, b"payload");
         assert!(response.ttfb_ms >= 20, "ttfb_ms={}", response.ttfb_ms);
         assert!(
-            response.download_ms >= 20,
-            "download_ms={}",
-            response.download_ms
+            response.body_read_ms >= 20,
+            "body_read_ms={}",
+            response.body_read_ms
         );
         assert!(response.ttfb_ms <= response.elapsed_ms);
-        assert!(response.download_ms <= response.elapsed_ms);
-        assert!(response.ttfb_ms + response.download_ms <= response.elapsed_ms);
+        assert!(response.body_read_ms <= response.elapsed_ms);
+        assert!(response.ttfb_ms + response.body_read_ms <= response.elapsed_ms);
         task.await.unwrap();
     }
 
@@ -1311,7 +1564,7 @@ mod tests {
         ok_req.verify_tls = false;
         let ok_resp = engine.send(&ok_req, &BTreeMap::new()).await.unwrap();
         assert_eq!(ok_resp.status, 200);
-        assert_eq!(ok_resp.body, "ok");
+        assert_eq!(ok_resp.body, b"ok");
 
         let mut redir_req = ApiRequest::new(
             "GET",

@@ -8,7 +8,6 @@ use std::{ops::Range, sync::Arc};
 const MAX_WRAP_LINES: usize = 400;
 const MAX_DISPLAY_LINE_BYTES: usize = 4096;
 const MAX_DISPLAY_LINES: usize = 50_000;
-pub const MAX_PRETTY_JSON_SOURCE_BYTES: usize = 512 * 1024;
 pub const MAX_HIGHLIGHTED_JSON_LINES: usize = 20_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

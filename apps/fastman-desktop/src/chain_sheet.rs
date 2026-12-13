@@ -693,15 +693,22 @@ impl ChainSheet {
                     |report: &ChainStepReport, response: Option<&fastman_core::HttpResponse>| {
                         let fields = response
                             .filter(|response| !response.truncated)
-                            .and_then(|response| serde_json::from_str(&response.body).ok())
+                            .and_then(|response| serde_json::from_slice(&response.body).ok())
                             .map_or_else(Vec::new, |value| {
                                 let mut fields = Vec::new();
                                 json_fields(&value, "", &mut fields);
                                 fields
                             });
-                        let excerpt = response
-                            .filter(|_| keep_previews)
-                            .map(|response| response_excerpt(&response.body));
+                        let excerpt = response.filter(|_| keep_previews).map(|response| {
+                            let Ok(body) = std::str::from_utf8(&response.body) else {
+                                return "Binary response; text preview unavailable".to_owned();
+                            };
+                            let mut excerpt = response_excerpt(body);
+                            if response.truncated && body.len() <= RESPONSE_PREVIEW_BYTES {
+                                excerpt.push_str("\n[Capture truncated]");
+                            }
+                            excerpt
+                        });
                         let _ =
                             progress.try_send(RunUpdate::Finished(report.clone(), fields, excerpt));
                     },
