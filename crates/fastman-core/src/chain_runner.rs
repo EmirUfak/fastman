@@ -13,6 +13,7 @@ pub use graph::restrict_chain_to_step;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::future::{Future, pending};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::time::{Instant, sleep_until};
 
@@ -277,6 +278,8 @@ pub struct ChainStepReport {
     pub outcome: ChainStepOutcome,
     pub failure: Option<ChainFailure>,
     pub elapsed: Duration,
+    /// The prepared request reached the HTTP client, even if interrupted later.
+    pub attempted: bool,
     pub response: Option<ChainResponsePreview>,
     /// Indices into the step's configured capture rules. No values are retained.
     pub captures: Vec<usize>,
@@ -575,6 +578,7 @@ pub async fn run_chain_interruptible<BeforeStep: Future<Output = ()>>(
     for (index, planned) in plan.into_iter().enumerate() {
         let mut report = ChainStepReport::new(index, index, &planned.step);
         let mut started = None;
+        let attempt = Arc::new(OnceLock::new());
         let mut received = None;
         if let Some(origin) = planned.origin.as_deref()
             && !aborted
@@ -595,6 +599,7 @@ pub async fn run_chain_interruptible<BeforeStep: Future<Output = ()>>(
                     step,
                     origin,
                     &unavailable_captures,
+                    Arc::clone(&attempt),
                 )
                 .await
             };
@@ -613,6 +618,7 @@ pub async fn run_chain_interruptible<BeforeStep: Future<Output = ()>>(
                 options.fail_on_http_error,
             );
         }
+        report.attempted = attempt.get().is_some();
         report.elapsed = started.map_or(Duration::ZERO, |start| start.elapsed());
         aborted |= matches!(
             report.failure,
@@ -658,6 +664,7 @@ impl ChainStepReport {
             },
             failure: None,
             elapsed: Duration::ZERO,
+            attempted: false,
             response: None,
             captures: Vec::new(),
             capture_types: Vec::new(),
@@ -758,6 +765,7 @@ async fn send_step(
     step: &ChainStep,
     origin: &str,
     unavailable_captures: &BTreeSet<String>,
+    attempt: Arc<OnceLock<std::time::Instant>>,
 ) -> Result<crate::HttpResponse, ChainFailure> {
     let mut resolved = context.resolved_variables();
     for name in unavailable_captures {
@@ -807,6 +815,8 @@ async fn send_step(
         engine
     };
     engine
+        .clone()
+        .with_attempt_marker(attempt)
         .send_with_secrets(&request, &resolved)
         .await
         .map_err(|error| match error {
@@ -995,7 +1005,9 @@ mod tests {
                     .unwrap();
             let report = report.unwrap();
             assert_eq!(report[0].outcome, ChainStepOutcome::Passed { status: 200 });
+            assert!(report[0].attempted);
             if cancel_run {
+                assert!(!report[1].attempted);
                 assert_eq!(report[1].failure, Some(ChainFailure::Cancelled));
                 assert_eq!(report[1].elapsed, Duration::ZERO);
                 assert!(
@@ -1060,6 +1072,8 @@ mod tests {
             let report = report.unwrap();
             assert!(!format!("{report:?}").contains("fixture-secret"));
             assert_eq!(report[0].failure, Some(expected));
+            assert!(report[0].attempted);
+            assert!(!report[1].attempted);
             assert_eq!(report[1].outcome, ChainStepOutcome::Skipped);
         }
     }

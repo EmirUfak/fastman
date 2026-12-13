@@ -1,3 +1,5 @@
+pub(crate) mod history;
+
 use crate::command_palette::CommandPaletteView;
 use crate::explorer::{ExplorerCacheKey, ExplorerRow};
 use crate::import_view::CurlImportConfirmView;
@@ -13,11 +15,13 @@ use crate::{
 };
 use anyhow::{Context as _, Result};
 use fastman_core::{
-    ApiRequest, Auth, Folder, HttpBody, HttpEngine, Project, ProjectStore, Workspace, curl,
+    ApiRequest, Auth, Folder, HttpBody, HttpEngine, HttpError, Project, ProjectStore, Workspace,
+    curl,
     secrets::{MemorySecretStore, OsSecretStore, ResolvedVariables, SecretStore},
     security::{
         SensitiveFieldFinding, collect_sensitive_request_findings, sanitize_request_credentials,
     },
+    storage::history::{HistoryOutcome, HistoryRecord},
 };
 use gpui_kit::component::{
     ActiveTheme as _, IndexPath, Sizable as _, Theme, ThemeMode, WindowExt as _,
@@ -37,7 +41,8 @@ use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, OnceLock},
+    time::Duration,
 };
 use tokio::{runtime::Runtime, task::AbortHandle};
 
@@ -155,7 +160,6 @@ pub struct WorkspaceView {
     run_generation: u64,
     pub(super) in_flight_request_id: Option<String>,
     pending_abort: Option<AbortHandle>,
-    pending: Option<Task<()>>,
     responses: ResponseCache,
     pub(super) cached_request_count: usize,
     pub(super) params_active_count: usize,
@@ -479,7 +483,6 @@ impl WorkspaceView {
             run_generation: 0,
             in_flight_request_id: None,
             pending_abort: None,
-            pending: None,
             responses: ResponseCache::default(),
             cached_request_count: 0,
             params_active_count: 0,
@@ -1542,37 +1545,41 @@ impl WorkspaceView {
                     view.restore_project_selector(window, cx);
                     return;
                 }
-                view.chain_editor = None;
-                view.cancel(cx);
-                view.active_project = index;
-                if let Some(window) = window {
-                    if view
-                        .project_selector
-                        .read(cx)
-                        .selected_index(cx)
-                        .map(|p| p.row)
-                        != Some(index)
-                    {
-                        view.project_selector.update(cx, |sel, cx| {
-                            sel.set_selected_index(
-                                Some(IndexPath::default().row(index)),
-                                window,
-                                cx,
-                            );
-                        });
-                    }
-                    view.selected_id = view.current().first_request_id();
-                    view.open_tabs = view.selected_id.clone().into_iter().collect();
-                    view.target_folder = None;
-                    view.prune_responses_to_current_project();
-                    view.refresh_resolved_variables();
-                    view.refresh_request_count();
-                    view.expand_initial();
-                    view.load_editor(window, cx);
-                    view.set_status(format!("Project: {}", view.current().name), false, cx);
-                }
+                view.activate_project(index, window, cx);
             },
         );
+    }
+
+    fn activate_project(
+        &mut self,
+        index: usize,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.chain_editor = None;
+        self.cancel(cx);
+        self.active_project = index;
+        let Some(window) = window else { return };
+        if self
+            .project_selector
+            .read(cx)
+            .selected_index(cx)
+            .map(|p| p.row)
+            != Some(index)
+        {
+            self.project_selector.update(cx, |sel, cx| {
+                sel.set_selected_index(Some(IndexPath::default().row(index)), window, cx);
+            });
+        }
+        self.selected_id = self.current().first_request_id();
+        self.open_tabs = self.selected_id.clone().into_iter().collect();
+        self.target_folder = None;
+        self.prune_responses_to_current_project();
+        self.refresh_resolved_variables();
+        self.refresh_request_count();
+        self.expand_initial();
+        self.load_editor(window, cx);
+        self.set_status(format!("Project: {}", self.current().name), false, cx);
     }
 
     pub(super) fn focus_folder_from_palette(
@@ -2772,7 +2779,6 @@ impl WorkspaceView {
         if let Some(abort) = self.pending_abort.take() {
             abort.abort();
         }
-        self.pending = None;
         self.set_status("Request cancelled / idle", false, cx);
     }
 
@@ -2868,46 +2874,113 @@ impl WorkspaceView {
         );
 
         let generation = self.run_generation;
-        let engine = self.engine.as_ref().expect("engine initialized").clone();
+        let history = self.history_dispatch();
+        let record = HistoryRecord::for_request(
+            &self.current().id,
+            &request_id,
+            &request.method,
+            Duration::ZERO,
+        )
+        .map(|mut row| {
+            row.project_stamp = history.project_stamp;
+            row
+        });
+        let attempt = Arc::new(OnceLock::new());
+        let engine = self
+            .engine
+            .as_ref()
+            .expect("engine initialized")
+            .clone()
+            .with_attempt_marker(Arc::clone(&attempt));
         let runtime = self.runtime.as_ref().expect("runtime initialized");
+        let writer = Arc::new(OnceLock::new());
+        let writer_for_send = Arc::clone(&writer);
+        let attempt_for_send = Arc::clone(&attempt);
         let handle = runtime.spawn(async move {
-            if let Some(path) = destination {
-                return engine
-                    .download(&request, &resolved, &path)
-                    .await
-                    .map(|bytes| {
+            // Capture the on-disk generation before sending, even across app instances.
+            if let Some(ready) = history.ready().await {
+                let _ = writer_for_send.set(ready);
+            }
+            let mut row = record;
+            let result = if let Some(path) = destination {
+                let result = engine
+                    .download_with_metadata(&request, &resolved, &path)
+                    .await;
+                if let Some(row) = &mut row {
+                    match &result {
+                        Ok((status, bytes)) => history::complete_http(row, *status, *bytes),
+                        Err(error) => history::fail_http(row, error),
+                    }
+                }
+                result
+                    .map(|(_, bytes)| {
                         (
                             None,
                             SharedString::from(format!("Saved {bytes} decoded bytes")),
                         )
                     })
-                    .map_err(|error| (None, error.to_string()));
-            }
-            match engine.send_for_display(&request, &resolved).await {
-                Ok(response) => {
-                    let status_line = SharedString::from(format!(
-                        "{} {} · {} · {}",
-                        response.status,
-                        response.reason,
-                        crate::response_view::format_duration(response.elapsed_ms),
-                        response.size_summary(),
-                    ));
-                    let entry = ResponseCacheEntry::from_response(response, sent_method, sent_url);
-                    Ok((Some(entry), status_line))
+                    .map_err(|error| (None, error.to_string()))
+            } else {
+                match engine.send_for_display(&request, &resolved).await {
+                    Ok(response) => {
+                        if let Some(row) = &mut row {
+                            history::complete_http(
+                                row,
+                                response.status,
+                                response.decoded_bytes_observed,
+                            );
+                        }
+                        let status_line = SharedString::from(format!(
+                            "{} {} · {} · {}",
+                            response.status,
+                            response.reason,
+                            crate::response_view::format_duration(response.elapsed_ms),
+                            response.size_summary(),
+                        ));
+                        let entry =
+                            ResponseCacheEntry::from_response(response, sent_method, sent_url);
+                        Ok((Some(entry), status_line))
+                    }
+                    Err(error) => {
+                        if let Some(row) = &mut row {
+                            history::fail_http(row, &error);
+                        }
+                        Err((
+                            Some(ResponseCacheEntry::from_error(
+                                error.to_string(),
+                                sent_method,
+                                sent_url,
+                            )),
+                            error.to_string(),
+                        ))
+                    }
                 }
-                Err(error) => Err((
-                    Some(ResponseCacheEntry::from_error(
-                        error.to_string(),
-                        sent_method,
-                        sent_url,
-                    )),
-                    error.to_string(),
-                )),
-            }
+            };
+            let row = match (attempt_for_send.get(), row) {
+                (Some(started), Some(mut row)) => {
+                    row.elapsed_ms = started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
+                    Some(row)
+                }
+                _ => None,
+            };
+            (result, row)
         });
         self.pending_abort = Some(handle.abort_handle());
-        self.pending = Some(cx.spawn(async move |this, cx| {
-            let result = handle.await;
+        cx.spawn(async move |this, cx| {
+            let (result, row) = match handle.await {
+                Ok((result, row)) => (Ok(result), row),
+                Err(error) => {
+                    let row = record.zip(attempt.get()).map(|(mut row, started)| {
+                        row.elapsed_ms =
+                            started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
+                        if error.is_cancelled() {
+                            row.outcome = HistoryOutcome::Cancelled;
+                        }
+                        row
+                    });
+                    (Err(error), row)
+                }
+            };
             _ = this.update(cx, |view, cx| {
                 if view.run_generation != generation {
                     return;
@@ -2951,7 +3024,11 @@ impl WorkspaceView {
                 }
                 cx.notify();
             });
-        }));
+            if let (Some(writer), Some(row)) = (writer.get(), row) {
+                writer.append(vec![row]);
+            }
+        })
+        .detach();
         cx.notify();
     }
 
@@ -3160,6 +3237,15 @@ impl Render for WorkspaceView {
                     )),
             )
             .child(div().flex_1())
+            .child(
+                Button::new("open-request-history")
+                    .small()
+                    .ghost()
+                    .label("History")
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.open_history(window, cx);
+                    })),
+            )
             .child(
                 Button::new("open-command-palette")
                     .small()
@@ -3600,14 +3686,27 @@ mod tests {
             let mut request = ApiRequest::new(
                 "GET",
                 "Binary",
-                format!("http://{}", listener.local_addr().unwrap()),
+                format!(
+                    "http://{}/{{{{token}}}}?q={{{{token}}}}",
+                    listener.local_addr().unwrap()
+                ),
             );
             request.auth = fastman_core::Auth::Bearer {
                 token: "{{token}}".into(),
             };
-            project
-                .variables
-                .insert("token".into(), "desktop-binary-canary".into());
+            request.headers = vec![
+                fastman_core::KeyValue::new("Cookie", "session={{token}}"),
+                fastman_core::KeyValue::new("X-Header", "{{token}}"),
+            ];
+            request.body = fastman_core::HttpBody::Text("{{token}}".into());
+            let key = fastman_core::secrets::make_keychain_key(&project.id, "history-fixture");
+            project.secret_variables.insert(
+                "token".into(),
+                fastman_core::SecretRef::Keychain { key: key.clone() },
+            );
+            let secrets = std::sync::Arc::new(MemorySecretStore::new());
+            secrets.set(&key, "desktop-binary-canary").unwrap();
+            let history = store.history();
             project.collections[0].requests.push(request);
             store.save(&project).unwrap();
 
@@ -3620,9 +3719,19 @@ mod tests {
                         stream.read_exact(&mut byte).unwrap();
                         request.extend(byte);
                     }
+                    let headers = String::from_utf8(request).unwrap();
+                    assert!(
+                        headers.starts_with("GET /desktop-binary-canary?q=desktop-binary-canary ")
+                    );
+                    assert!(headers.contains("cookie: session=desktop-binary-canary"));
+                    assert!(headers.contains("x-header: desktop-binary-canary"));
+                    assert!(headers.contains("authorization: Bearer desktop-binary-canary"));
+                    let mut payload = [0; b"desktop-binary-canary".len()];
+                    stream.read_exact(&mut payload).unwrap();
+                    assert_eq!(&payload, b"desktop-binary-canary");
                     write!(
                         stream,
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        "HTTP/1.1 200 private-reason-canary\r\nSet-Cookie: server-cookie-canary\r\nX-Test: server-header-canary\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                         BODY.len()
                     )
                     .unwrap();
@@ -3635,7 +3744,10 @@ mod tests {
             let (window, view) = cx
                 .update(|cx| {
                     gpui_kit::open_window(Default::default(), cx, |window, cx| {
-                        cx.new(|cx| WorkspaceView::with_store(store, window, cx).unwrap())
+                        cx.new(|cx| {
+                            WorkspaceView::with_store_and_secrets(store, secrets, window, cx)
+                                .unwrap()
+                        })
                     })
                 })
                 .unwrap();
@@ -3705,6 +3817,197 @@ mod tests {
                 assert_eq!(response.raw_body.as_ref(), "<REDACTED>");
             });
             fixture.join().unwrap();
+            drain_persistence(&mut cx, &view);
+            let rows = history.snapshot().unwrap().records;
+            assert_eq!(
+                rows.len(),
+                2,
+                "preflight download failure must not be recorded"
+            );
+            assert!(
+                rows.iter()
+                    .all(|row| row.status == Some(200) && row.decoded_bytes == Some(BODY.len()))
+            );
+            let export =
+                fastman_core::export::postman(&project, &project.collections[0].id).unwrap();
+            let mut text = export.json;
+            for entry in std::fs::read_dir(root.path().join(".history")).unwrap() {
+                let entry = entry.unwrap();
+                assert_eq!(entry.file_name(), "history.json");
+                text.push_str(&std::fs::read_to_string(entry.path()).unwrap());
+            }
+            for sentinel in [
+                "desktop-binary-canary",
+                "private-reason-canary",
+                "server-cookie-canary",
+                "server-header-canary",
+            ] {
+                assert!(!text.contains(sentinel), "sentinel leaked: {sentinel}");
+            }
+        });
+    }
+
+    #[test]
+    fn history_keeps_cancelled_send_in_dispatch_workspace_and_replays_current_definition() {
+        run_view_test(|| {
+            use fastman_core::storage::history::HistoryOutcome;
+            use gpui_kit::component::WindowExt as _;
+            use std::io::{Read as _, Write as _};
+            use std::time::{Duration, Instant};
+
+            let root = tempfile::tempdir().unwrap();
+            let store = ProjectStore::at(root.path());
+            let other = store.create_workspace("Other").unwrap();
+            let other_history = store.for_workspace(&other.id).unwrap().history();
+            let mut project = store.create("Replay fixture").unwrap();
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let request = ApiRequest::new("GET", "Fixture", format!("{origin}/before"));
+            let request_id = request.id.clone();
+            project.collections[0].requests.push(request);
+            store.save(&project).unwrap();
+            let history = store.history();
+
+            let (seen, request_seen) = std::sync::mpsc::channel();
+            let server = std::thread::spawn(move || {
+                for (path, behavior) in [
+                    ("before", "cancel"),
+                    ("after", "success"),
+                    ("after", "timeout"),
+                    ("after", "fail"),
+                ] {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    let mut head = Vec::new();
+                    while !head.ends_with(b"\r\n\r\n") {
+                        let mut byte = [0];
+                        stream.read_exact(&mut byte).unwrap();
+                        head.extend(byte);
+                    }
+                    assert!(head.starts_with(format!("GET /{path} ").as_bytes()));
+                    match behavior {
+                        "cancel" => {
+                            seen.send(()).unwrap();
+                            assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+                        }
+                        "success" => stream
+                            .write_all(b"HTTP/1.1 204 OK\r\nConnection: close\r\n\r\n")
+                            .unwrap(),
+                        "timeout" => {
+                            stream
+                                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n")
+                                .unwrap();
+                            assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+                        }
+                        _ => stream.write_all(b"invalid-error-canary\r\n").unwrap(),
+                    }
+                }
+            });
+
+            let mut cx = TestAppContext::single();
+            cx.update(gpui_kit::init);
+            let (window, view) = cx
+                .update(|cx| {
+                    gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                        cx.new(|cx| WorkspaceView::with_store(store, window, cx).unwrap())
+                    })
+                })
+                .unwrap();
+            let wait = |cx: &TestAppContext, condition: &dyn Fn(&TestAppContext) -> bool| {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    cx.run_until_parked();
+                    if condition(cx) {
+                        break;
+                    }
+                    assert!(Instant::now() < deadline, "history fixture timed out");
+                    std::thread::yield_now();
+                }
+            };
+            let send = |cx: &mut TestAppContext| {
+                cx.update_window(window, |_, window, cx| {
+                    view.update(cx, |view, cx| view.send(Some(window), cx));
+                })
+                .unwrap();
+            };
+            send(&mut cx);
+            request_seen.recv_timeout(Duration::from_secs(5)).unwrap();
+            let switch = |cx: &mut TestAppContext, index| {
+                cx.update_window(window, |_, window, cx| {
+                    view.update(cx, |view, cx| view.switch_workspace(index, window, cx));
+                })
+                .unwrap();
+                wait(cx, &|cx| {
+                    cx.read(|cx| view.read(cx).active_workspace == index)
+                });
+            };
+            switch(&mut cx, 1);
+            wait(&cx, &|_| history.snapshot().unwrap().records.len() == 1);
+            let row = history.snapshot().unwrap().records[0];
+            assert!(matches!(row.outcome, HistoryOutcome::Cancelled));
+            assert_eq!(row.request_id.to_string(), request_id);
+            assert!(other_history.snapshot().unwrap().records.is_empty());
+            switch(&mut cx, 0);
+
+            cx.update_window(window, |_, window, cx| {
+                view.update(cx, |view, cx| {
+                    WorkspaceView::set_input(&view.url, format!("{origin}/after"), window, cx);
+                    WorkspaceView::set_input(&view.timeout, "500", window, cx);
+                    view.mark_dirty(cx);
+                    assert_eq!(
+                        view.history_label(&row).1,
+                        Some("Definition may have changed")
+                    );
+                    view.replay_history(history.clone(), row, window, cx);
+                });
+            })
+            .unwrap();
+            wait(&cx, &|_| history.snapshot().unwrap().records.len() == 2);
+            assert_eq!(history.snapshot().unwrap().records[0].status, Some(204));
+            send(&mut cx);
+            wait(&cx, &|_| history.snapshot().unwrap().records.len() == 3);
+            assert!(matches!(
+                history.snapshot().unwrap().records[0].outcome,
+                HistoryOutcome::TimedOut
+            ));
+            send(&mut cx);
+            wait(&cx, &|_| history.snapshot().unwrap().records.len() == 4);
+            assert!(matches!(
+                history.snapshot().unwrap().records[0].outcome,
+                HistoryOutcome::Failed
+            ));
+            let disk = std::fs::read_to_string(root.path().join(".history/history.json")).unwrap();
+            assert!(!disk.contains("invalid-error-canary"));
+
+            let ticket = history.begin().unwrap().unwrap();
+            history.append(ticket, vec![row; 900]).unwrap();
+            cx.update_window(window, |_, window, cx| {
+                view.update(cx, |view, cx| view.open_history(window, cx));
+                assert!(window.has_active_dialog(cx));
+            })
+            .unwrap();
+            cx.read(|cx| view.read(cx).persistence.clone())
+                .flush_blocking();
+            cx.run_until_parked();
+            cx.update_window(window, |_, window, cx| {
+                window.close_dialog(cx);
+                view.update(cx, |view, cx| {
+                    view.delete_request_now(&request_id, window, cx);
+                    assert_eq!(view.history_label(&row).1, Some("Request deleted"));
+                    view.replay_history(history.clone(), row, window, cx);
+                });
+            })
+            .unwrap();
+            wait(&cx, &|cx| {
+                cx.read(|cx| {
+                    view.read(cx)
+                        .status
+                        .starts_with("Cannot replay: request deleted")
+                })
+            });
+            server.join().unwrap();
         });
     }
 

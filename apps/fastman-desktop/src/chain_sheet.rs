@@ -877,6 +877,9 @@ impl ChainSheet {
             cx.notify();
             return;
         }
+        let Ok(history) = self.workspace.update(cx, |view, _| view.history_dispatch()) else {
+            return;
+        };
         let chain_id = chain.id.clone();
         let finalizers: Vec<bool> = chain.steps.iter().map(|step| step.finalizer).collect();
         let (cancel, cancelled) = oneshot::channel();
@@ -900,7 +903,10 @@ impl ChainSheet {
         self.run_definition = Some(chain);
         let keep_previews = self.keep_previews;
         let worker = runtime.spawn(async move {
-            run_chain_interruptible(
+            let project_stamp = history.project_stamp;
+            let writer = history.ready().await;
+            let mut rows = Vec::new();
+            let result = run_chain_interruptible(
                 &project,
                 &chain_id,
                 settings.environment.as_deref(),
@@ -947,6 +953,16 @@ impl ChainSheet {
                         }
                     },
                     |report: &ChainStepReport, response: Option<&fastman_core::HttpResponse>| {
+                        if writer.is_some()
+                            && let Some(row) = crate::workspace::history::chain_record(
+                                &project,
+                                &project.chains[0],
+                                report,
+                                project_stamp,
+                            )
+                        {
+                            rows.push(row);
+                        }
                         let fields = response
                             .filter(|response| !response.truncated)
                             .and_then(|response| serde_json::from_slice(&response.body).ok())
@@ -964,8 +980,11 @@ impl ChainSheet {
                     },
                 ),
             )
-            .await
-            .map(|_| ())
+            .await;
+            if let Some(writer) = writer {
+                writer.append(rows);
+            }
+            result.map(|_| ())
         });
         cx.spawn(async move |this, cx| {
             while let Some(update) = updates.recv().await {
@@ -1726,6 +1745,7 @@ mod tests {
     fn check_graph_sheet_run() {
         let root = tempfile::tempdir().unwrap();
         let store = ProjectStore::at(root.path());
+        let history = store.history();
         let mut project = store.create("Graph").unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -1836,6 +1856,28 @@ mod tests {
             assert!(!view.has_changes(cx));
         });
         server.join().unwrap();
+        cx.update(|cx| workspace.read(cx).persistence.flush_blocking());
+        let rows = history.snapshot().unwrap().records;
+        assert_eq!(rows.len(), 2);
+        let completion_order: Vec<_> = rows
+            .iter()
+            .rev()
+            .map(|row| {
+                let step = row.step.unwrap();
+                assert_eq!(step.chain_id.to_string(), chain.id);
+                (step.definition_index, step.completion_index, row.status)
+            })
+            .collect();
+        cx.read(|cx| {
+            let reports = &sheet.read(cx).reports;
+            assert_eq!(
+                completion_order,
+                [
+                    (2, reports[&2].completion_index, Some(201)),
+                    (0, reports[&0].completion_index, Some(204)),
+                ]
+            );
+        });
     }
 
     #[test]
@@ -1875,6 +1917,7 @@ mod tests {
     fn check_sheet_run() {
         let root = tempfile::tempdir().unwrap();
         let store = ProjectStore::at(root.path());
+        let history = store.history();
         let mut project = store.create("Fixture").unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -2025,5 +2068,13 @@ mod tests {
             assert!(project.chains.contains(&chain));
         });
         server.join().unwrap();
+        cx.update(|cx| workspace.read(cx).persistence.flush_blocking());
+        assert_eq!(history.snapshot().unwrap().records.len(), 1);
+        let path = root.path().join(".history/history.json");
+        assert!(
+            !std::fs::read_to_string(path)
+                .unwrap()
+                .contains("masked-canary")
+        );
     }
 }

@@ -355,6 +355,7 @@ mod tests {
             },
             failure,
             elapsed: Duration::ZERO,
+            attempted: true,
             response: None,
             captures: Vec::new(),
             capture_types: Vec::new(),

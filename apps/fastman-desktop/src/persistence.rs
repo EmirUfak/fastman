@@ -1,6 +1,7 @@
 use fastman_core::{
     Project, ProjectStore,
     secrets::{SecretChangePlan, SecretStore},
+    storage::history::{HistoryRecord, HistoryStore, HistoryTicket, MAX_HISTORY_ROWS},
 };
 use std::{
     collections::VecDeque,
@@ -73,6 +74,7 @@ struct SaveProjectJob {
 enum WorkerJob {
     SaveProject(Box<SaveProjectJob>),
     RunIo(Box<dyn FnOnce() + Send + 'static>),
+    AppendHistory(HistoryStore, HistoryTicket, Vec<HistoryRecord>),
 }
 
 struct QueueState {
@@ -190,6 +192,11 @@ impl PersistenceWorker {
                                 }
                             }
                             WorkerJob::RunIo(task) => task(),
+                            WorkerJob::AppendHistory(store, ticket, records) => {
+                                if store.append(ticket, records).is_err() {
+                                    eprintln!("Could not append workspace request history");
+                                }
+                            }
                         }
                     }
 
@@ -297,6 +304,38 @@ impl PersistenceWorker {
         rx
     }
 
+    pub(crate) fn append_history(
+        &self,
+        store: HistoryStore,
+        ticket: HistoryTicket,
+        records: Vec<HistoryRecord>,
+    ) {
+        if records.is_empty() {
+            return;
+        }
+        let mut state = self
+            .inner
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        // An intervening I/O job can clear or disable history. Batch only adjacent appends.
+        if let Some(WorkerJob::AppendHistory(queued_store, queued_ticket, queued)) =
+            state.queue.back_mut()
+            && *queued_store == store
+            && *queued_ticket == ticket
+        {
+            queued.extend(records);
+            let excess = queued.len().saturating_sub(MAX_HISTORY_ROWS);
+            queued.drain(..excess);
+        } else {
+            state
+                .queue
+                .push_back(WorkerJob::AppendHistory(store, ticket, records));
+            self.inner.shared.work_ready.notify_one();
+        }
+    }
+
     pub(crate) fn submit_io<T, F>(&self, op: F) -> OneshotReceiver<T>
     where
         T: Send + 'static,
@@ -389,6 +428,42 @@ mod tests {
     use super::*;
     use fastman_core::model::{ApiRequest, Folder, HttpBody, KeyValue};
     use std::time::Instant;
+
+    #[test]
+    fn queued_history_batches_respect_clear_and_disable_barriers() {
+        let root = tempfile::tempdir().unwrap();
+        let project = Project::new("Fixture");
+        let request = ApiRequest::new("GET", "Fixture", "");
+        let row =
+            HistoryRecord::for_request(&project.id, &request.id, &request.method, Duration::ZERO)
+                .unwrap();
+        let store = ProjectStore::at(root.path()).history();
+        let worker = PersistenceWorker::new();
+        let ticket = store.begin().unwrap().unwrap();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let _blocker = worker.submit_io(move || blocked.recv().unwrap());
+        worker.append_history(store.clone(), ticket, vec![row]);
+        worker.append_history(store.clone(), ticket, vec![row]);
+        let (report_count, count) = std::sync::mpsc::channel();
+        let io_store = store.clone();
+        let _clear = worker.submit_io(move || -> anyhow::Result<()> {
+            report_count.send(io_store.snapshot()?.records.len())?;
+            io_store.clear()
+        });
+        worker.append_history(store.clone(), ticket, vec![row]);
+        release.send(()).unwrap();
+        worker.flush_blocking();
+        assert_eq!(count.try_recv().unwrap(), 2);
+        assert!(store.snapshot().unwrap().records.is_empty());
+
+        let next = store.begin().unwrap().unwrap();
+        let io_store = store.clone();
+        let _disable = worker.submit_io(move || io_store.set_enabled(false));
+        worker.append_history(store.clone(), next, vec![row]);
+        worker.flush_blocking();
+        assert!(store.begin().unwrap().is_none());
+        assert!(store.snapshot().unwrap().records.is_empty());
+    }
 
     fn build_large_project(request_count: usize) -> Project {
         let mut project = Project::new("Benchmark 1k");

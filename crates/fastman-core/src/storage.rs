@@ -1,3 +1,5 @@
+pub mod history;
+
 use crate::chain_runner::validate_chain_inputs;
 use crate::model::{
     ApiRequest, CHAIN_SCHEMA_VERSION, Folder, MAX_FOLDER_DEPTH, Project, SCHEMA_VERSION, SecretRef,
@@ -13,7 +15,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     thread,
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
 
@@ -30,12 +32,18 @@ pub struct Workspace {
     pub name: String,
 }
 
+#[derive(Debug)]
+struct ProjectVersion {
+    digest: [u8; 32],
+    stamp: Option<u64>,
+}
+
 /// Local folder structure: `<root>/<uuid>/project.json`. Folder/request hierarchy
 /// is represented in the JSON tree, not as executable filesystem paths.
 #[derive(Debug, Clone)]
 pub struct ProjectStore {
     root: PathBuf,
-    known_hashes: Arc<Mutex<HashMap<String, [u8; 32]>>>,
+    versions: Arc<Mutex<HashMap<String, ProjectVersion>>>,
 }
 
 impl ProjectStore {
@@ -139,12 +147,39 @@ impl ProjectStore {
     pub fn at(root: impl Into<PathBuf>) -> Self {
         Self {
             root: root.into(),
-            known_hashes: Arc::new(Mutex::new(HashMap::new())),
+            versions: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Reject a replay from a stale in-memory project without changing save conflict tracking.
+    pub fn verify_project_snapshot(&self, id: &str) -> Result<()> {
+        let id = Uuid::parse_str(id)?.to_string();
+        let dir = self.root.join(&id);
+        anyhow::ensure!(dir.is_dir(), "Project deleted");
+        let _lock = DirLockGuard::acquire(&dir)?;
+        let path = dir.join("project.json");
+        anyhow::ensure!(path.is_file(), "Project file missing; reload the workspace");
+        let digest = sha256(&read_bounded(&path, MAX_PROJECT_BYTES)?);
+        let versions = self
+            .versions
+            .lock()
+            .map_err(|_| anyhow!("Project versions unavailable"))?;
+        anyhow::ensure!(
+            versions
+                .get(&id)
+                .is_some_and(|version| version.digest == digest),
+            "Project changed on disk; reload the workspace"
+        );
+        Ok(())
+    }
+
+    /// Modification time of the project snapshot last loaded or saved by this store.
+    pub fn known_project_stamp(&self, id: &str) -> Option<u64> {
+        self.versions.lock().ok()?.get(id)?.stamp
     }
 }
 
@@ -256,8 +291,14 @@ impl ProjectStore {
             bail!("Project ID disagrees with directory");
         }
         let digest = sha256(&bytes);
-        if let Ok(mut map) = self.known_hashes.lock() {
-            map.insert(id_str.to_owned(), digest);
+        if let Ok(mut map) = self.versions.lock() {
+            map.insert(
+                id_str.to_owned(),
+                ProjectVersion {
+                    digest,
+                    stamp: project_stamp(path),
+                },
+            );
         }
         Ok(project)
     }
@@ -297,10 +338,10 @@ impl ProjectStore {
             let disk_bytes = read_bounded(&dest, MAX_PROJECT_BYTES)?;
             let disk_digest = sha256(&disk_bytes);
             let known = self
-                .known_hashes
+                .versions
                 .lock()
                 .ok()
-                .and_then(|map| map.get(&id_str).copied());
+                .and_then(|map| map.get(&id_str).map(|version| version.digest));
             match known {
                 Some(expected) if expected != disk_digest => {
                     bail!(
@@ -343,12 +384,30 @@ impl ProjectStore {
         temp.disarm();
         enforce_private_file_perms(&dest);
         sync_directory(&dir);
-        if let Ok(mut map) = self.known_hashes.lock() {
-            map.insert(id_str, new_digest);
+        if let Ok(mut map) = self.versions.lock() {
+            map.insert(
+                id_str,
+                ProjectVersion {
+                    digest: new_digest,
+                    stamp: project_stamp(&dest),
+                },
+            );
         }
         drop(lock);
         Ok(())
     }
+}
+
+fn project_stamp(path: &Path) -> Option<u64> {
+    fs::metadata(path)
+        .ok()?
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_nanos()
+        .try_into()
+        .ok()
 }
 
 pub(crate) fn read_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>> {

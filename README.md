@@ -165,6 +165,18 @@ Postman collection imports support multipart text fields and warn when a file-ba
 
 Each project is a JSON file (`schema_version = 1`) in the OS local data directory, or in `FASTMAN_HOME` if that is set. Literal `Auth` credentials are kept in memory only; template references can be saved. `Secret` variables are stored in the OS credential store (Windows Credential Manager, macOS Keychain, or Linux `secret-tool`), and `Env` variables read process environment variables at runtime. **Custom headers, query params, bodies, and plain variable values *are* saved to disk**, so don't put secrets in them. See [SECURITY.md](SECURITY.md#security-model--known-caveats).
 
+### Request history
+
+Desktop **History** shows attempted requests, downloads, and chain steps for the current workspace. Skipped, disabled, or invalid requests that never reached the HTTP client are omitted. There is no separate chain summary. CLI commands do not write history.
+
+History stores timestamps, canonical UUIDs for projects, requests, chains and steps, step order and finalizer status, standard HTTP methods (custom methods show as “Other”), available status codes, elapsed time, decoded byte counts, and outcomes. It also stores the project's local file modification time as a conservative change indicator. It never stores URLs (including paths and query strings), names, destination paths, header or cookie values, bodies, captures, error text, or credentials. Definitions with noncanonical IDs are omitted. A completed send can have a non-2xx status; a chain step can fail its checks even after receiving a response.
+
+Filter by project, request, or chain. **Replay** asks for confirmation, then sends the current request in its project's active environment using current credentials. It does not reuse chain inputs, cookies, or download destinations. Missing requests or projects cannot be replayed. Reload the workspace if a project changed on disk. An edit, an unrelated project save, or an unavailable saved revision can show “Definition may have changed.”
+
+Each workspace keeps at most 1,000 attempts, 30 days, and 256 KiB, whichever limit removes entries first. Pruning runs when history is accessed; there is no background deletion timer. **Clear history** removes existing entries. **Disable** stops recording and preserves existing entries until cleared or expired. Both invalidate pending writes, including batches from chains already running. Re-enabling does not backfill requests. Unreadable formats (malformed, oversized, or unsupported versions) recover to empty, disabled history.
+
+History lives under `.history/` in the workspace's local project-store directory. Keep that directory out of Git and shared backups. Collection exports never include history. Local history is not encrypted: someone with access to the files or backups can see usage patterns and correlate IDs with definitions. Clear is not secure erasure.
+
 ## Features
 
 | Area | Desktop | CLI |
@@ -173,6 +185,7 @@ Each project is a JSON file (`schema_version = 1`) in the OS local data director
 | Explorer | Virtualized nested folders, search, context menus, drag-and-drop | — |
 | Request editor | Method, URL with `{{var}}` and `:path` highlighting, query params, path variables, headers, auth, body (JSON, text, form, binary, file, multipart), timeout, per-request TLS verification opt-out | — |
 | Request execution | Async, cancellable; same-origin redirects only (max 10); 100–300,000 ms timeout; 2 MiB capture / 64 MiB observation; streaming downloads up to 512 MiB | `send` (with `--env`, `--raw`, `--output`) |
+| Request history | Workspace-local metadata, filters, and replay | — |
 | Request chains | Visual flow canvas, auto-linked JSON inputs, typed checks, pause/resume, opt-in raw previews, linear and v2 conditional/parallel graphs with finalizers | `chain list`, `chain validate`, `chain run` (`--timeout-ms`, `--fail-on-http-error`, `--report`, `--json`) |
 | Response viewer | Status, header/body/total timing, decoded size, final URL, bounded text/hex preview, searchable pretty or raw body, headers, cookies, **Download…**, persistent panel placement | Status, header/body/total timing, bounded escaped text/hex preview, `--output` downloads |
 | Command palette | `Ctrl+K` / `Cmd+K` fuzzy search across requests, folders, projects, workspaces, environments, and actions | — |
@@ -188,7 +201,7 @@ The following are **not implemented yet**:
 - **Requests:** OAuth 2.0, Digest, and AWS SigV4 auth; proxy and client-certificate configuration.
 - **Protocols:** GraphQL tooling, WebSocket, gRPC, and SSE.
 - **Automation:** scripted tests and full collection runners. Fastman supports declarative request chains with checks and captures, and will never execute JavaScript.
-- **Data:** request history; unbounded streaming display in the response viewer (responses up to 512 MiB can be streamed to a file via **Download…** or `send --output`; see [RESPONSES.md](RESPONSES.md)).
+- **Data:** unbounded streaming display in the response viewer (responses up to 512 MiB can be streamed to a file via **Download…** or `send --output`; see [RESPONSES.md](RESPONSES.md)).
 - **Distribution:** installers, publisher signing, and an automatic updater.
 
 ## Repository layout

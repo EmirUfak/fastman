@@ -270,6 +270,7 @@ pub struct HttpEngine {
     client: Client,
     insecure_client: Arc<OnceLock<Client>>,
     session: Option<Arc<ChainSession>>,
+    attempt: Option<Arc<OnceLock<Instant>>>,
 }
 
 struct ChainSession {
@@ -380,6 +381,7 @@ impl HttpEngine {
             client,
             insecure_client: Arc::new(OnceLock::new()),
             session: None,
+            attempt: None,
         })
     }
 
@@ -425,7 +427,14 @@ impl HttpEngine {
             client,
             insecure_client: Arc::new(OnceLock::new()),
             session: Some(session),
+            attempt: None,
         })
+    }
+
+    /// Mark when a validated request is handed to the HTTP client.
+    pub fn with_attempt_marker(mut self, marker: Arc<OnceLock<Instant>>) -> Self {
+        self.attempt = Some(marker);
+        self
     }
 
     /// The only code path that performs network I/O. Nothing is sent until
@@ -486,6 +495,18 @@ impl HttpEngine {
         resolved: &ResolvedVariables,
         destination: &Path,
     ) -> Result<usize, HttpError> {
+        self.download_with_metadata(request, resolved, destination)
+            .await
+            .map(|(_, bytes)| bytes)
+    }
+
+    /// Return the response status and the decoded byte count of a saved download.
+    pub async fn download_with_metadata(
+        &self,
+        request: &ApiRequest,
+        resolved: &ResolvedVariables,
+        destination: &Path,
+    ) -> Result<(u16, usize), HttpError> {
         let destination_buf = destination.to_path_buf();
         let (file, temp_path) = tokio::task::spawn_blocking(move || {
             match destination_buf.symlink_metadata() {
@@ -513,7 +534,7 @@ impl HttpEngine {
         let temp_guard = DownloadTemp(Some(temp_path));
         let mut output = tokio::fs::File::from_std(file);
         let secrets = resolved.secret_values();
-        let bytes = tokio::time::timeout(request_timeout(request), async {
+        let metadata = tokio::time::timeout(request_timeout(request), async {
             let response = self
                 .send_inner(
                     request,
@@ -525,7 +546,7 @@ impl HttpEngine {
                 )
                 .await?;
             output.flush().await.map_err(HttpError::DownloadFile)?;
-            Ok::<_, HttpError>(response.decoded_bytes_observed)
+            Ok::<_, HttpError>((response.status, response.decoded_bytes_observed))
         })
         .await
         .map_err(|_| HttpError::DownloadTimeout)??;
@@ -535,7 +556,7 @@ impl HttpEngine {
             .await
             .map_err(|error| HttpError::DownloadFile(io::Error::other(error)))?
             .map_err(HttpError::DownloadFile)?;
-        Ok(bytes)
+        Ok(metadata)
     }
 
     pub(crate) fn resolve_url(
@@ -849,9 +870,15 @@ impl HttpEngine {
         };
         let mut display_secrets = secret_values.to_vec();
         display_secrets.extend(credentials.iter().map(String::as_str));
+        let prepared = builder
+            .build()
+            .map_err(|err| sanitize_reqwest_error(err, &display_secrets))?;
         let started = Instant::now();
-        let mut response = builder
-            .send()
+        if let Some(marker) = &self.attempt {
+            let _ = marker.set(started);
+        }
+        let mut response = client
+            .execute(prepared)
             .await
             .map_err(|err| sanitize_reqwest_error(err, &display_secrets))?;
         let headers_received = Instant::now();

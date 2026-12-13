@@ -2,11 +2,16 @@ use super::*;
 use crate::HttpResponse;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use std::pin::Pin;
-use std::sync::{Arc, OnceLock};
 use std::task::{Context, Waker};
 
 const MAX_IN_FLIGHT: usize = 4;
 const CLEANUP_TIME: Duration = Duration::from_secs(5);
+
+#[derive(Default)]
+struct StepTiming {
+    started: OnceLock<Instant>,
+    attempt: Arc<OnceLock<std::time::Instant>>,
+}
 
 fn poll_ready(fut: Pin<&mut impl Future<Output = ()>>) -> bool {
     let mut cx = Context::from_waker(Waker::noop());
@@ -207,7 +212,7 @@ impl Graph {
             let timer = sleep_until(deadline);
             tokio::pin!(timer);
             let mut active = FuturesUnordered::new();
-            let mut started = BTreeMap::<usize, Arc<OnceLock<Instant>>>::new();
+            let mut started = BTreeMap::<usize, Arc<StepTiming>>::new();
             let mut serial_running = false;
             let mut stopped = false;
             let mut aborted = false;
@@ -283,7 +288,7 @@ impl Graph {
                                     &mut completion_index,
                                     active_index,
                                     &plan[active_index].step,
-                                    Some((reason, start.get().copied())),
+                                    Some((reason, Some(&start))),
                                     &mut progress,
                                 );
                             }
@@ -320,7 +325,7 @@ impl Graph {
                             })
                             .map(|(name, _)| name.clone())
                             .collect();
-                        let mark = Arc::new(OnceLock::new());
+                        let mark = Arc::new(StepTiming::default());
                         started.insert(index, Arc::clone(&mark));
                         let before = before_step(index);
                         let request = request.clone();
@@ -330,11 +335,19 @@ impl Graph {
                             if Instant::now() >= deadline {
                                 return (index, Err(ChainFailure::RunTimeout));
                             }
-                            let _ = mark.set(Instant::now());
+                            let _ = mark.started.set(Instant::now());
                             (
                                 index,
-                                send_step(engine, &snapshot, request, step, origin, &unavailable)
-                                    .await,
+                                send_step(
+                                    engine,
+                                    &snapshot,
+                                    request,
+                                    step,
+                                    origin,
+                                    &unavailable,
+                                    Arc::clone(&mark.attempt),
+                                )
+                                .await,
                             )
                         });
                     }
@@ -361,7 +374,7 @@ impl Graph {
                                 &mut completion_index,
                                 index,
                                 &plan[index].step,
-                                Some((reason, start.get().copied())),
+                                Some((reason, Some(&start))),
                                 &mut progress,
                             );
                         }
@@ -389,10 +402,9 @@ impl Graph {
                     deadline,
                     fail_on_http_error,
                 );
-                report.elapsed = started
-                    .remove(&index)
-                    .and_then(|start| start.get().copied())
-                    .map_or(Duration::ZERO, |start| start.elapsed());
+                if let Some(timing) = started.remove(&index) {
+                    set_report_timing(&mut report, &timing);
+                }
                 if matches!(report.outcome, ChainStepOutcome::Passed { .. })
                     && let Some(response) = &response
                 {
@@ -431,17 +443,27 @@ fn publish(
     completion_index: &mut usize,
     index: usize,
     step: &ChainStep,
-    failure: Option<(ChainFailure, Option<Instant>)>,
+    failure: Option<(ChainFailure, Option<&StepTiming>)>,
     progress: &mut impl FnMut(&ChainStepReport, Option<&HttpResponse>),
 ) {
     let mut report = ChainStepReport::new(index, *completion_index, step);
     if let Some((reason, start)) = failure {
         report.request_failed(reason);
-        report.elapsed = start.map_or(Duration::ZERO, |start| start.elapsed());
+        if let Some(timing) = start {
+            set_report_timing(&mut report, timing);
+        }
     }
     progress(&report, None);
     reports[index] = Some(report);
     *completion_index += 1;
+}
+
+fn set_report_timing(report: &mut ChainStepReport, timing: &StepTiming) {
+    report.elapsed = timing
+        .started
+        .get()
+        .map_or(Duration::ZERO, Instant::elapsed);
+    report.attempted = timing.attempt.get().is_some();
 }
 
 #[cfg(test)]
