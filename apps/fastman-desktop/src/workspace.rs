@@ -1545,7 +1545,7 @@ impl WorkspaceView {
                     view.restore_project_selector(window, cx);
                     return;
                 }
-                view.activate_project(index, window, cx);
+                view.activate_project(index, None, window, cx);
             },
         );
     }
@@ -1553,6 +1553,7 @@ impl WorkspaceView {
     fn activate_project(
         &mut self,
         index: usize,
+        initial_request: Option<String>,
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
@@ -1571,7 +1572,9 @@ impl WorkspaceView {
                 sel.set_selected_index(Some(IndexPath::default().row(index)), window, cx);
             });
         }
-        self.selected_id = self.current().first_request_id();
+        self.selected_id = initial_request
+            .filter(|id| self.current().find_request(id).is_some())
+            .or_else(|| self.current().first_request_id());
         self.open_tabs = self.selected_id.clone().into_iter().collect();
         self.target_folder = None;
         self.prune_responses_to_current_project();
@@ -2902,6 +2905,7 @@ impl WorkspaceView {
                 let _ = writer_for_send.set(ready);
             }
             let mut row = record;
+            let mut response_elapsed_ms = None;
             let result = if let Some(path) = destination {
                 let result = engine
                     .download_with_metadata(&request, &resolved, &path)
@@ -2923,6 +2927,8 @@ impl WorkspaceView {
             } else {
                 match engine.send_for_display(&request, &resolved).await {
                     Ok(response) => {
+                        response_elapsed_ms =
+                            Some(u64::try_from(response.elapsed_ms).unwrap_or(u64::MAX));
                         if let Some(row) = &mut row {
                             history::complete_http(
                                 row,
@@ -2958,7 +2964,9 @@ impl WorkspaceView {
             };
             let row = match (attempt_for_send.get(), row) {
                 (Some(started), Some(mut row)) => {
-                    row.elapsed_ms = started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
+                    row.elapsed_ms = response_elapsed_ms.unwrap_or_else(|| {
+                        started.elapsed().as_millis().try_into().unwrap_or(u64::MAX)
+                    });
                     Some(row)
                 }
                 _ => None,
@@ -3241,7 +3249,9 @@ impl Render for WorkspaceView {
                 Button::new("open-request-history")
                     .small()
                     .ghost()
+                    .icon(svg_icon("icons/clock.svg").small())
                     .label("History")
+                    .tooltip("Open Request History")
                     .on_click(cx.listener(|view, _, window, cx| {
                         view.open_history(window, cx);
                     })),
@@ -4079,7 +4089,7 @@ mod tests {
         run_view_test(check_failed_tree_move);
     }
 
-    fn drain_persistence(cx: &mut TestAppContext, view: &Entity<WorkspaceView>) {
+    pub(super) fn drain_persistence(cx: &mut TestAppContext, view: &Entity<WorkspaceView>) {
         loop {
             let worker = cx.update(|cx| view.read(cx).persistence.clone());
             worker.flush_blocking();
@@ -4160,7 +4170,7 @@ mod tests {
         });
     }
 
-    fn run_view_test(test: fn()) {
+    pub(super) fn run_view_test(test: fn()) {
         // Building the full view in debug mode exceeds the default test stack on Windows.
         let result = std::thread::Builder::new()
             .stack_size(16 * 1024 * 1024)

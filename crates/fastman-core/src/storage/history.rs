@@ -1,11 +1,15 @@
 //! Workspace-local history. Only typed metadata crosses the persistence boundary.
-use super::{DirLockGuard, ProjectStore, ensure_private_dir, sync_directory};
+use super::{
+    DirLockGuard, LOCK_RETRY_INTERVAL, ProjectStore, enforce_private_file_perms,
+    ensure_private_dir, sync_directory,
+};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
     io::{ErrorKind, Read, Write},
     path::{Path, PathBuf},
+    thread,
     time::{Duration, UNIX_EPOCH},
 };
 use uuid::Uuid;
@@ -15,7 +19,7 @@ const MAX_HISTORY_BYTES: usize = 256 * 1024;
 const MAX_AGE_MS: u64 = 30 * 24 * 60 * 60 * 1_000;
 const VERSION: u32 = 1;
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HistoryMethod {
     Get,
@@ -47,7 +51,7 @@ impl From<&str> for HistoryMethod {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HistoryOutcome {
     Completed,
@@ -56,7 +60,7 @@ pub enum HistoryOutcome {
     Cancelled,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HistoryStep {
     pub chain_id: Uuid,
@@ -66,7 +70,7 @@ pub struct HistoryStep {
     pub finalizer: bool,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HistoryRecord {
     pub timestamp_ms: u64,
@@ -127,9 +131,12 @@ struct HistoryFile {
     records: Vec<HistoryRecord>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HistorySnapshot {
     pub enabled: bool,
     pub records: Vec<HistoryRecord>,
+    /// True when this read recovered from a malformed, oversized, or unsupported file.
+    pub recovered: bool,
 }
 
 impl ProjectStore {
@@ -139,7 +146,12 @@ impl ProjectStore {
 }
 
 fn now_ms() -> u64 {
-    UNIX_EPOCH.elapsed().unwrap_or_default().as_millis() as u64
+    UNIX_EPOCH
+        .elapsed()
+        .unwrap_or_default()
+        .as_millis()
+        .try_into()
+        .unwrap_or(u64::MAX)
 }
 
 impl HistoryFile {
@@ -175,33 +187,43 @@ impl HistoryFile {
 }
 
 impl HistoryStore {
-    fn transaction<T>(&self, op: impl FnOnce(&mut HistoryFile) -> (T, bool)) -> Result<T> {
+    fn transaction<T>(
+        &self,
+        strict_cleanup: bool,
+        op: impl FnOnce(&mut HistoryFile, bool) -> (T, bool),
+    ) -> Result<T> {
         if fs::symlink_metadata(&self.0).is_ok_and(|metadata| !metadata.is_dir()) {
             bail!("Workspace history path must be a directory");
         }
         ensure_private_dir(&self.0)?;
         let _lock = DirLockGuard::acquire(&self.0)?;
+        // A crash during atomic replacement can leave a private staging file; sweep under lock.
+        let cleanup = remove_staged_files(&self.0);
         let path = self.0.join("history.json");
-        let (mut file, needs_replacement) = read_history(&path)?;
+        let (mut file, needs_replacement, recovered) = read_history(&path)?;
         let before = file.records.len();
         file.prune(now_ms());
         let pruned = before != file.records.len();
-        let (result, changed) = op(&mut file);
+        let (result, changed) = op(&mut file, recovered);
         if needs_replacement || changed || pruned {
             let mut temp = tempfile::Builder::new()
                 .prefix(".history-")
                 .tempfile_in(&self.0)
                 .context("Create temporary history")?;
             temp.write_all(&file.encode()?)?;
-            temp.as_file().sync_all()?;
-            temp.persist(&path).context("Replace workspace history")?;
+            temp.as_file().sync_data()?;
+            persist_history(temp, &path)?;
+            enforce_private_file_perms(&path);
             sync_directory(&self.0);
+        }
+        if strict_cleanup {
+            cleanup?;
         }
         Ok(result)
     }
 
     pub fn begin(&self) -> Result<Option<HistoryTicket>> {
-        self.transaction(|file| {
+        self.transaction(false, |file, _| {
             (
                 file.enabled.then_some(HistoryTicket(file.generation)),
                 false,
@@ -209,27 +231,34 @@ impl HistoryStore {
         })
     }
 
-    pub fn append(&self, ticket: HistoryTicket, records: Vec<HistoryRecord>) -> Result<()> {
+    /// Append attempted records in chronological (oldest-first) order.
+    /// Newest records are retained first when enforcing retention limits.
+    pub fn append(&self, ticket: HistoryTicket, mut records: Vec<HistoryRecord>) -> Result<()> {
         if records.is_empty() {
             return Ok(());
         }
-        self.transaction(|file| {
+        self.transaction(false, |file, _| {
             if !file.enabled || ticket.0 != file.generation {
                 return ((), false);
             }
-            file.records
-                .splice(..0, records.into_iter().rev().take(MAX_HISTORY_ROWS));
+            records.reverse();
+            if records.len() > MAX_HISTORY_ROWS {
+                records.sort_by_key(|r| std::cmp::Reverse(r.timestamp_ms));
+                records.truncate(MAX_HISTORY_ROWS);
+            }
+            file.records.splice(..0, records);
             file.prune(now_ms());
             ((), true)
         })
     }
 
     pub fn snapshot(&self) -> Result<HistorySnapshot> {
-        self.transaction(|file| {
+        self.transaction(false, |file, recovered| {
             (
                 HistorySnapshot {
                     enabled: file.enabled,
                     records: file.records.clone(),
+                    recovered,
                 },
                 false,
             )
@@ -237,27 +266,15 @@ impl HistoryStore {
     }
 
     pub fn clear(&self) -> Result<()> {
-        self.transaction(|file| {
-            // A crash during atomic replacement can leave a private staging file.
-            let cleanup = (|| -> Result<()> {
-                for entry in fs::read_dir(&self.0)? {
-                    let entry = entry?;
-                    if entry.file_name().to_string_lossy().starts_with(".history-")
-                        && entry.file_type()?.is_file()
-                    {
-                        fs::remove_file(entry.path())?;
-                    }
-                }
-                Ok(())
-            })();
+        self.transaction(true, |file, _| {
             file.records.clear();
             file.generation = Uuid::new_v4();
-            (cleanup, true)
-        })?
+            ((), true)
+        })
     }
 
     pub fn set_enabled(&self, enabled: bool) -> Result<()> {
-        self.transaction(|file| {
+        self.transaction(false, |file, _| {
             let changed = file.enabled != enabled;
             if changed {
                 file.enabled = enabled;
@@ -268,12 +285,48 @@ impl HistoryStore {
     }
 }
 
-fn read_history(path: &Path) -> Result<(HistoryFile, bool)> {
+fn remove_staged_files(dir: &Path) -> Result<()> {
+    let mut first_err = None;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_name().to_string_lossy().starts_with(".history-")
+            && entry.file_type()?.is_file()
+            && let Err(err) = fs::remove_file(entry.path())
+            && first_err.is_none()
+        {
+            first_err = Some(err);
+        }
+    }
+    match first_err {
+        Some(err) => Err(err).context("Remove staged workspace history"),
+        None => Ok(()),
+    }
+}
+
+fn persist_history(mut temp: tempfile::NamedTempFile, path: &Path) -> Result<()> {
+    for attempt in 0..5 {
+        match temp.persist(path) {
+            Ok(_) => return Ok(()),
+            Err(err)
+                if cfg!(windows)
+                    && attempt < 4
+                    && err.error.kind() == ErrorKind::PermissionDenied =>
+            {
+                temp = err.file;
+                thread::sleep(LOCK_RETRY_INTERVAL);
+            }
+            Err(err) => return Err(err).context("Replace workspace history"),
+        }
+    }
+    unreachable!("loop always returns on the final attempt")
+}
+
+fn read_history(path: &Path) -> Result<(HistoryFile, bool, bool)> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if !metadata.is_file() => bail!("Workspace history must be a regular file"),
         Ok(_) => {}
         Err(error) if error.kind() == ErrorKind::NotFound => {
-            return Ok((HistoryFile::empty(), true));
+            return Ok((HistoryFile::empty(), true, false));
         }
         Err(error) => return Err(error).context("Inspect workspace history"),
     }
@@ -286,7 +339,8 @@ fn read_history(path: &Path) -> Result<(HistoryFile, bool)> {
             && let Ok(history) = serde_json::from_slice::<HistoryFile>(&bytes)
             && history.version == VERSION
         {
-            return Ok((history, false));
+            enforce_private_file_perms(path);
+            return Ok((history, false, false));
         }
     }
     // Corruption can erase the opt-out. Require an explicit opt-in to resume.
@@ -295,6 +349,7 @@ fn read_history(path: &Path) -> Result<(HistoryFile, bool)> {
             enabled: false,
             ..HistoryFile::empty()
         },
+        true,
         true,
     ))
 }
@@ -441,20 +496,165 @@ mod tests {
             ..HistoryFile::empty()
         })
         .unwrap();
+        let mut unknown = serde_json::to_value(HistoryFile::empty()).unwrap();
+        unknown["extra"] = serde_json::json!("unexpected");
+        let unknown_bytes = serde_json::to_vec(&unknown).unwrap();
         for bytes in [
             b"broken".to_vec(),
             unsupported,
+            unknown_bytes,
             vec![b' '; MAX_HISTORY_BYTES + 1],
         ] {
             fs::write(&path, bytes).unwrap();
             let recovered = store.snapshot().unwrap();
             assert!(!recovered.enabled);
+            assert!(recovered.recovered);
             assert!(recovered.records.is_empty());
             assert!(fs::metadata(&path).unwrap().len() < MAX_HISTORY_BYTES as u64);
+            let steady = store.snapshot().unwrap();
+            assert!(!steady.recovered);
         }
         store.set_enabled(true).unwrap();
         store.append(ticket, vec![row(now_ms())]).unwrap();
         assert!(store.snapshot().unwrap().records.is_empty());
         assert_eq!(projects.load(&project.id).unwrap().name, "Untouched");
+    }
+
+    #[test]
+    fn canonical_id_and_for_request_filter_noncanonical_ids_and_collapse_methods() {
+        let id = Uuid::new_v4();
+        let canonical = id.to_string();
+        assert_eq!(canonical_id(&canonical), Some(id));
+        assert_eq!(canonical_id(&canonical.to_ascii_uppercase()), None);
+        assert_eq!(canonical_id(&id.simple().to_string()), None);
+        assert_eq!(canonical_id(&format!("{{{canonical}}}")), None);
+        assert_eq!(canonical_id("not-a-uuid"), None);
+
+        let req_id = Uuid::new_v4().to_string();
+        assert!(
+            HistoryRecord::for_request(
+                &canonical.to_ascii_uppercase(),
+                &req_id,
+                "GET",
+                Duration::ZERO
+            )
+            .is_none()
+        );
+        assert!(
+            HistoryRecord::for_request(&canonical, "legacy-id", "GET", Duration::ZERO).is_none()
+        );
+        let custom =
+            HistoryRecord::for_request(&canonical, &req_id, "PURGE", Duration::from_millis(7))
+                .unwrap();
+        assert_eq!(custom.method, HistoryMethod::Other);
+        assert_eq!(custom.elapsed_ms, 7);
+        let lower = HistoryRecord::for_request(&canonical, &req_id, "get", Duration::ZERO).unwrap();
+        assert_eq!(lower.method, HistoryMethod::Other);
+    }
+
+    #[test]
+    fn append_over_cap_retains_newest_rows_regardless_of_input_order_and_preserves_ties() {
+        let root = tempfile::tempdir().unwrap();
+        let store = ProjectStore::at(root.path()).history();
+        let ticket = store.begin().unwrap().unwrap();
+        let now = now_ms();
+
+        // Pass > MAX_HISTORY_ROWS in newest-first order; the newest row at index 0 must survive.
+        let newest_first: Vec<_> = (0..=MAX_HISTORY_ROWS + 5)
+            .map(|offset| row(now - offset as u64))
+            .collect();
+        store.append(ticket, newest_first.clone()).unwrap();
+        let snap = store.snapshot().unwrap();
+        assert_eq!(snap.records.len(), MAX_HISTORY_ROWS);
+        assert_eq!(snap.records[0].request_id, newest_first[0].request_id);
+
+        // Equal-timestamp rows passed oldest-first keep the latest row first.
+        store.clear().unwrap();
+        let ticket = store.begin().unwrap().unwrap();
+        let first = row(now);
+        let second = row(now);
+        store.append(ticket, vec![first, second]).unwrap();
+        let snap = store.snapshot().unwrap();
+        assert_eq!(
+            snap.records
+                .iter()
+                .map(|r| r.request_id)
+                .collect::<Vec<_>>(),
+            vec![second.request_id, first.request_id]
+        );
+    }
+
+    #[test]
+    fn snapshot_sweeps_orphaned_staging_files_and_rejects_non_regular_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let store = ProjectStore::at(root.path()).history();
+        store.begin().unwrap();
+        let orphan = store.0.join(".history-orphaned");
+        fs::write(&orphan, b"stale").unwrap();
+        store.snapshot().unwrap();
+        assert!(!orphan.exists());
+
+        // Non-directory at `.history` is rejected.
+        let file_root = tempfile::tempdir().unwrap();
+        fs::write(file_root.path().join(".history"), b"not-a-dir").unwrap();
+        assert!(
+            ProjectStore::at(file_root.path())
+                .history()
+                .snapshot()
+                .is_err()
+        );
+
+        // Directory at `history.json` is rejected.
+        let dir_root = tempfile::tempdir().unwrap();
+        let dir_store = ProjectStore::at(dir_root.path()).history();
+        fs::create_dir_all(dir_store.0.join("history.json")).unwrap();
+        assert!(dir_store.snapshot().is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn history_enforces_private_unix_permissions_and_rejects_symlinks() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let root = tempfile::tempdir().unwrap();
+        let store = ProjectStore::at(root.path()).history();
+        store.begin().unwrap();
+        let file_path = store.0.join("history.json");
+        assert_eq!(
+            fs::metadata(&store.0).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(&file_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // Broad permissions on an existing valid history file are tightened on next read.
+        fs::set_permissions(&file_path, fs::Permissions::from_mode(0o644)).unwrap();
+        store.snapshot().unwrap();
+        assert_eq!(
+            fs::metadata(&file_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // Symlink at `.history` is rejected.
+        let target = tempfile::tempdir().unwrap();
+        let link_root = tempfile::tempdir().unwrap();
+        symlink(target.path(), link_root.path().join(".history")).unwrap();
+        assert!(
+            ProjectStore::at(link_root.path())
+                .history()
+                .snapshot()
+                .is_err()
+        );
+
+        // Symlink at `history.json` is rejected.
+        let link_file_root = tempfile::tempdir().unwrap();
+        let link_store = ProjectStore::at(link_file_root.path()).history();
+        fs::create_dir_all(&link_store.0).unwrap();
+        let external = target.path().join("other.json");
+        fs::write(&external, b"{}").unwrap();
+        symlink(&external, link_store.0.join("history.json")).unwrap();
+        assert!(link_store.snapshot().is_err());
     }
 }

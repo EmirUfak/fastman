@@ -431,7 +431,8 @@ impl HttpEngine {
         })
     }
 
-    /// Mark when a validated request is handed to the HTTP client.
+    /// Attach a one-shot marker that records when a validated request is handed
+    /// to the HTTP client. Intended for a cloned engine used for a single send.
     pub fn with_attempt_marker(mut self, marker: Arc<OnceLock<Instant>>) -> Self {
         self.attempt = Some(marker);
         self
@@ -1745,5 +1746,81 @@ mod tests {
             !transport_err.to_string().contains("super_path_canary_42"),
             "{transport_err}"
         );
+    }
+
+    #[tokio::test]
+    async fn attempt_marker_and_download_with_metadata_distinguish_preflight_from_http() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for response in [
+                "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnope",
+            ] {
+                let (mut conn, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = conn.read(&mut buf).await.unwrap();
+                conn.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+
+        let resolved = ResolvedVariables::default();
+        let temp = tempfile::tempdir().unwrap();
+
+        // Preflight URL error leaves attempt marker unset.
+        let bad_marker = Arc::new(OnceLock::new());
+        let bad_req = ApiRequest::new("GET", "Bad", "ftp://example.com/nope");
+        assert!(
+            HttpEngine::new()
+                .unwrap()
+                .with_attempt_marker(Arc::clone(&bad_marker))
+                .send_with_secrets(&bad_req, &resolved)
+                .await
+                .is_err()
+        );
+        assert!(bad_marker.get().is_none());
+
+        // Preflight download destination-exists error leaves attempt marker unset.
+        let existing = temp.path().join("exists.bin");
+        std::fs::write(&existing, b"keep").unwrap();
+        let exists_marker = Arc::new(OnceLock::new());
+        let req = ApiRequest::new("GET", "Dl", format!("http://{addr}/file"));
+        assert!(
+            HttpEngine::new()
+                .unwrap()
+                .with_attempt_marker(Arc::clone(&exists_marker))
+                .download_with_metadata(&req, &resolved, &existing)
+                .await
+                .is_err()
+        );
+        assert!(exists_marker.get().is_none());
+
+        // Successful download sets attempt marker and returns status + decoded bytes.
+        let ok_marker = Arc::new(OnceLock::new());
+        let out = temp.path().join("ok.bin");
+        let (status, bytes) = HttpEngine::new()
+            .unwrap()
+            .with_attempt_marker(Arc::clone(&ok_marker))
+            .download_with_metadata(&req, &resolved, &out)
+            .await
+            .unwrap();
+        assert_eq!((status, bytes), (200, 5));
+        assert!(ok_marker.get().is_some());
+        assert_eq!(std::fs::read(&out).unwrap(), b"hello");
+
+        // Non-2xx download still marks attempted and surfaces DownloadStatus.
+        let err_marker = Arc::new(OnceLock::new());
+        let missing = temp.path().join("missing.bin");
+        let err = HttpEngine::new()
+            .unwrap()
+            .with_attempt_marker(Arc::clone(&err_marker))
+            .download_with_metadata(&req, &resolved, &missing)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, HttpError::DownloadStatus(404)));
+        assert!(err_marker.get().is_some());
+        assert!(!missing.exists());
+
+        server.await.unwrap();
     }
 }

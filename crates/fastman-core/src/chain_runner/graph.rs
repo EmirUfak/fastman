@@ -872,6 +872,7 @@ mod tests {
         .unwrap();
         assert_eq!(before_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert_eq!(reports[0].failure, Some(ChainFailure::RunTimeout));
+        assert!(reports.iter().all(|report| !report.attempted));
         assert!(
             reports[1..]
                 .iter()
@@ -898,11 +899,51 @@ mod tests {
         .unwrap();
         assert_eq!(before_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert_eq!(reports[0].failure, Some(ChainFailure::Cancelled));
+        assert!(reports.iter().all(|report| !report.attempted));
         assert!(
             reports[1..]
                 .iter()
                 .all(|report| matches!(report.outcome, ChainStepOutcome::Skipped))
         );
+    }
+
+    #[tokio::test]
+    async fn graph_marks_missing_capture_input_unattempted() {
+        let (origin, server) = serve_once(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+        )
+        .await;
+        let mut project = fixture(&origin, &["first", "second"]);
+        project.chains[0].steps[0].captures.push(CaptureRule {
+            name: "tok".into(),
+            source: CaptureSource::JsonField {
+                pointer: "/missing".into(),
+            },
+            required: false,
+            sensitive: false,
+        });
+        dependencies(&mut project.chains[0].steps[1], &["first"]);
+        project.chains[0].steps[1].inputs.push(ChainInput {
+            source_step_id: "first".into(),
+            capture_name: "tok".into(),
+            target: ChainInputTarget::Variable { name: "tok".into() },
+        });
+        project.collections[0].requests[1].url = format!("{origin}/{{{{tok}}}}");
+        let chain_id = project.chains[0].id.clone();
+        let reports = run_chain_with_report(
+            &project,
+            &chain_id,
+            None,
+            &MemorySecretStore::new(),
+            options(&origin),
+            pending(),
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
+        assert!(reports[0].attempted);
+        assert_eq!(reports[1].failure, Some(ChainFailure::MissingDependency));
+        assert!(!reports[1].attempted);
     }
 
     #[test]

@@ -167,15 +167,9 @@ Each project is a JSON file (`schema_version = 1`) in the OS local data director
 
 ### Request history
 
-Desktop **History** shows attempted requests, downloads, and chain steps for the current workspace. Skipped, disabled, or invalid requests that never reached the HTTP client are omitted. There is no separate chain summary. CLI commands do not write history.
+Desktop **History** records attempted requests, downloads, and chain steps for the current workspace (CLI commands do not write history). Entries store typed metadata only—timestamps, canonical IDs, method, status, elapsed time, decoded byte count, and outcome—never URLs, names, headers, cookies, bodies, captures, error text, or credentials.
 
-History stores timestamps, canonical UUIDs for projects, requests, chains and steps, step order and finalizer status, standard HTTP methods (custom methods show as “Other”), available status codes, elapsed time, decoded byte counts, and outcomes. It also stores the project's local file modification time as a conservative change indicator. It never stores URLs (including paths and query strings), names, destination paths, header or cookie values, bodies, captures, error text, or credentials. Definitions with noncanonical IDs are omitted. A completed send can have a non-2xx status; a chain step can fail its checks even after receiving a response.
-
-Filter by project, request, or chain. **Replay** asks for confirmation, then sends the current request in its project's active environment using current credentials. It does not reuse chain inputs, cookies, or download destinations. Missing requests or projects cannot be replayed. Reload the workspace if a project changed on disk. An edit, an unrelated project save, or an unavailable saved revision can show “Definition may have changed.”
-
-Each workspace keeps at most 1,000 attempts, 30 days, and 256 KiB, whichever limit removes entries first. Pruning runs when history is accessed; there is no background deletion timer. **Clear history** removes existing entries. **Disable** stops recording and preserves existing entries until cleared or expired. Both invalidate pending writes, including batches from chains already running. Re-enabling does not backfill requests. Unreadable formats (malformed, oversized, or unsupported versions) recover to empty, disabled history.
-
-History lives under `.history/` in the workspace's local project-store directory. Keep that directory out of Git and shared backups. Collection exports never include history. Local history is not encrypted: someone with access to the files or backups can see usage patterns and correlate IDs with definitions. Clear is not secure erasure.
+Filter by workspace, project, request, or chain, or **Replay** (after confirmation) using the current request definition, active environment, and credentials. Each workspace keeps up to 1,000 attempts, 30 days, or 256 KiB under `.history/`, with **Clear history** and **Disable** controls. See [SECURITY.md](SECURITY.md#security-model--known-caveats) for storage and privacy caveats.
 
 ## Features
 

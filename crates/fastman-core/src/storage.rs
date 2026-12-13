@@ -157,7 +157,9 @@ impl ProjectStore {
 
     /// Reject a replay from a stale in-memory project without changing save conflict tracking.
     pub fn verify_project_snapshot(&self, id: &str) -> Result<()> {
-        let id = Uuid::parse_str(id)?.to_string();
+        let id = Uuid::parse_str(id)
+            .context("Invalid project ID")?
+            .to_string();
         let dir = self.root.join(&id);
         anyhow::ensure!(dir.is_dir(), "Project deleted");
         let _lock = DirLockGuard::acquire(&dir)?;
@@ -179,7 +181,8 @@ impl ProjectStore {
 
     /// Modification time of the project snapshot last loaded or saved by this store.
     pub fn known_project_stamp(&self, id: &str) -> Option<u64> {
-        self.versions.lock().ok()?.get(id)?.stamp
+        let id = Uuid::parse_str(id).ok()?.to_string();
+        self.versions.lock().ok()?.get(&id)?.stamp
     }
 }
 
@@ -291,14 +294,9 @@ impl ProjectStore {
             bail!("Project ID disagrees with directory");
         }
         let digest = sha256(&bytes);
+        let stamp = project_stamp(path);
         if let Ok(mut map) = self.versions.lock() {
-            map.insert(
-                id_str.to_owned(),
-                ProjectVersion {
-                    digest,
-                    stamp: project_stamp(path),
-                },
-            );
+            map.insert(id_str.to_owned(), ProjectVersion { digest, stamp });
         }
         Ok(project)
     }
@@ -384,12 +382,13 @@ impl ProjectStore {
         temp.disarm();
         enforce_private_file_perms(&dest);
         sync_directory(&dir);
+        let stamp = project_stamp(&dest);
         if let Ok(mut map) = self.versions.lock() {
             map.insert(
                 id_str,
                 ProjectVersion {
                     digest: new_digest,
-                    stamp: project_stamp(&dest),
+                    stamp,
                 },
             );
         }
@@ -1509,5 +1508,75 @@ mod tests {
             },
         );
         assert!(store.save(&bad_env_var).is_err());
+    }
+
+    #[test]
+    fn verify_project_snapshot_and_known_project_stamp_track_disk_state() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = ProjectStore::at(temp.path());
+        let mut project = store.create("Tracked").unwrap();
+
+        // Matching snapshot succeeds and stamp normalizes UUID casing.
+        store.verify_project_snapshot(&project.id).unwrap();
+        let stamp = store.known_project_stamp(&project.id);
+        assert!(stamp.is_some());
+        assert_eq!(
+            store.known_project_stamp(&project.id.to_ascii_uppercase()),
+            stamp
+        );
+
+        // Fresh store that has not loaded the project rejects verify_project_snapshot.
+        let fresh = ProjectStore::at(temp.path());
+        assert!(fresh.known_project_stamp(&project.id).is_none());
+        assert!(
+            fresh
+                .verify_project_snapshot(&project.id)
+                .unwrap_err()
+                .to_string()
+                .contains("changed on disk")
+        );
+
+        // External disk edit is detected without mutating `store`'s tracked digest.
+        let mut external = fresh.load(&project.id).unwrap();
+        external.name = "Changed elsewhere".into();
+        fresh.save(&external).unwrap();
+        assert!(
+            store
+                .verify_project_snapshot(&project.id)
+                .unwrap_err()
+                .to_string()
+                .contains("changed on disk")
+        );
+
+        // Reloading re-syncs the tracked snapshot.
+        project = store.load(&project.id).unwrap();
+        assert_eq!(project.name, "Changed elsewhere");
+        store.verify_project_snapshot(&project.id).unwrap();
+
+        // Missing file, deleted directory, and invalid UUID return clear errors.
+        let dir = temp.path().join(&project.id);
+        fs::remove_file(dir.join("project.json")).unwrap();
+        assert!(
+            store
+                .verify_project_snapshot(&project.id)
+                .unwrap_err()
+                .to_string()
+                .contains("Project file missing")
+        );
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(
+            store
+                .verify_project_snapshot(&project.id)
+                .unwrap_err()
+                .to_string()
+                .contains("Project deleted")
+        );
+        assert!(
+            store
+                .verify_project_snapshot("not-a-uuid")
+                .unwrap_err()
+                .to_string()
+                .contains("Invalid project ID")
+        );
     }
 }

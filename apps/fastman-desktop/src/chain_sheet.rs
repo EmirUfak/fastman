@@ -904,7 +904,22 @@ impl ChainSheet {
         let keep_previews = self.keep_previews;
         let worker = runtime.spawn(async move {
             let project_stamp = history.project_stamp;
-            let writer = history.ready().await;
+            tokio::pin!(cancelled);
+            let ready = history.ready();
+            tokio::pin!(ready);
+            let mut pre_cancelled = false;
+            let writer = tokio::select! {
+                biased;
+                res = &mut cancelled => {
+                    if res.is_ok() {
+                        pre_cancelled = true;
+                        None
+                    } else {
+                        ready.await
+                    }
+                }
+                writer = &mut ready => writer,
+            };
             let mut rows = Vec::new();
             let result = run_chain_interruptible(
                 &project,
@@ -918,7 +933,10 @@ impl ChainSheet {
                     fail_on_http_error: false,
                 },
                 (
-                    async {
+                    async move {
+                        if pre_cancelled {
+                            return;
+                        }
                         if cancelled.await.is_err() {
                             std::future::pending::<()>().await;
                         }
@@ -954,9 +972,11 @@ impl ChainSheet {
                     },
                     |report: &ChainStepReport, response: Option<&fastman_core::HttpResponse>| {
                         if writer.is_some()
+                            && let Some(executed_chain) =
+                                project.chains.iter().find(|c| c.id == chain_id)
                             && let Some(row) = crate::workspace::history::chain_record(
                                 &project,
-                                &project.chains[0],
+                                executed_chain,
                                 report,
                                 project_stamp,
                             )

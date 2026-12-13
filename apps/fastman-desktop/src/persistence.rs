@@ -308,7 +308,7 @@ impl PersistenceWorker {
         &self,
         store: HistoryStore,
         ticket: HistoryTicket,
-        records: Vec<HistoryRecord>,
+        mut records: Vec<HistoryRecord>,
     ) {
         if records.is_empty() {
             return;
@@ -319,6 +319,9 @@ impl PersistenceWorker {
             .state
             .lock()
             .unwrap_or_else(|err| err.into_inner());
+        if state.closed {
+            return;
+        }
         // An intervening I/O job can clear or disable history. Batch only adjacent appends.
         if let Some(WorkerJob::AppendHistory(queued_store, queued_ticket, queued)) =
             state.queue.back_mut()
@@ -329,6 +332,8 @@ impl PersistenceWorker {
             let excess = queued.len().saturating_sub(MAX_HISTORY_ROWS);
             queued.drain(..excess);
         } else {
+            let excess = records.len().saturating_sub(MAX_HISTORY_ROWS);
+            records.drain(..excess);
             state
                 .queue
                 .push_back(WorkerJob::AppendHistory(store, ticket, records));
