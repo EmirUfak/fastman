@@ -3141,6 +3141,14 @@ impl Render for WorkspaceView {
                                             return;
                                         }
                                         view.chain_mode = chain_mode;
+                                        if chain_mode
+                                            && let Some(editor) = view.chain_editor.clone()
+                                        {
+                                            let project = view.current().clone();
+                                            editor.update(cx, |sheet, cx| {
+                                                sheet.sync_project_metadata(&project, window, cx);
+                                            });
+                                        }
                                         cx.notify();
                                     }));
                             if self.chain_mode == chain_mode {

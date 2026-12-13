@@ -103,6 +103,21 @@ fn chain_exit_codes_environment_and_redacted_summaries() {
         sensitive: true,
     });
     capturing.steps.push(capture_step);
+    let mut legacy_stale = RequestChain::new("Stopped producer and implicit cleanup");
+    let mut stopped_producer = continuing.steps[0].clone();
+    stopped_producer.continue_on_failure = false;
+    let mut implicit_cleanup = continuing.steps[2].clone();
+    implicit_cleanup.always_run = true;
+    legacy_stale
+        .steps
+        .extend([stopped_producer, implicit_cleanup]);
+
+    let mut graph = RequestChain::new("Graph cleanup failure");
+    graph.version = 2;
+    let mut finalizer = ChainStep::new(&step.request_id);
+    finalizer.finalizer = true;
+    finalizer.captures = capturing.steps[0].captures.clone();
+    graph.steps.extend([finalizer, asserting.steps[0].clone()]);
     project.chains.extend([
         passing.clone(),
         asserting.clone(),
@@ -110,6 +125,8 @@ fn chain_exit_codes_environment_and_redacted_summaries() {
         expected_error.clone(),
         cleanup_chain.clone(),
         capturing.clone(),
+        legacy_stale.clone(),
+        graph.clone(),
     ]);
     store.save(&project).unwrap();
     let file = store.root().join(&project.id).join("project.json");
@@ -130,6 +147,9 @@ fn chain_exit_codes_environment_and_redacted_summaries() {
             Some("200 OK"),
             Some("200 OK"),
             None,
+            Some("200 OK"),
+            Some("200 OK"),
+            Some("200 OK"),
             #[cfg(unix)]
             Some("interrupt"),
         ] {
@@ -285,6 +305,26 @@ fn chain_exit_codes_environment_and_redacted_summaries() {
     assert_eq!(report["steps"][3]["state"], "passed");
     assert_eq!(run(&passing.id, "staging", &[]).status.code(), Some(3));
     assert_eq!(run(&passing.id, "missing", &[]).status.code(), Some(2));
+    let failed = run(&legacy_stale.id, "staging", &["--json"]);
+    assert_eq!(failed.status.code(), Some(4));
+    let report: serde_json::Value = serde_json::from_slice(&failed.stdout).unwrap();
+    assert_eq!(report["steps"][1]["failure"], "missing_dependency");
+    assert_eq!(report["steps"][1]["response"], serde_json::Value::Null);
+
+    let report_path = home.path().join("graph-report.json");
+    let failed = run(
+        &graph.id,
+        "staging",
+        &["--json", "--report", report_path.to_str().unwrap()],
+    );
+    assert_eq!(fs::read(report_path).unwrap(), failed.stdout);
+    assert_eq!(failed.status.code(), Some(4));
+    let report: serde_json::Value = serde_json::from_slice(&failed.stdout).unwrap();
+    assert_eq!(report["steps"][0]["finalizer"], true);
+    assert_eq!(report["steps"][0]["failure"], "capture");
+    assert_eq!(report["steps"][0]["completion_index"], 1);
+    assert_eq!(report["steps"][1]["failure"], "assertion");
+    assert_eq!(report["steps"][1]["completion_index"], 0);
     #[cfg(unix)]
     {
         let child = command("run", &cleanup_chain.id, "staging", &origin)

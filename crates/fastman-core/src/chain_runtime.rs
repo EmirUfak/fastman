@@ -5,12 +5,14 @@ use std::fmt;
 use std::sync::Arc;
 
 /// Private state for one run. Never serialized, logged, or shared between runs.
+#[derive(Clone)]
 pub struct ChainRunContext {
     base: ResolvedVariables,
     captures: BTreeMap<String, RunCapture>,
     sources: BTreeMap<(String, String), Option<Arc<CapturedValue>>>,
 }
 
+#[derive(Clone)]
 struct RunCapture {
     source_step_id: String,
     captured: Arc<CapturedValue>,
@@ -139,7 +141,14 @@ impl ChainRunContext {
         step: &ChainStep,
         response: &HttpResponse,
     ) -> Result<(), ChainRunError> {
-        let staged = extract_captures(step, response)?;
+        self.publish_captures(step, extract_captures(step, response)?)
+    }
+
+    pub(crate) fn publish_captures(
+        &mut self,
+        step: &ChainStep,
+        staged: Vec<CapturedValue>,
+    ) -> Result<(), ChainRunError> {
         let linked: BTreeSet<_> = step
             .captures
             .iter()
@@ -223,6 +232,7 @@ mod tests {
                     sensitive: true,
                 })
                 .collect(),
+            ..ChainStep::new("request")
         }
     }
 

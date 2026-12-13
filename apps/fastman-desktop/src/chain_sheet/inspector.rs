@@ -175,7 +175,12 @@ impl ChainSheet {
             .requests
             .iter()
             .find(|choice| choice.id == draft.step.request_id);
-        let always_run = draft.step.always_run;
+        let graph = self.is_graph();
+        let cleanup = if graph {
+            draft.step.finalizer
+        } else {
+            draft.step.always_run
+        };
         let continue_on_failure = draft.step.continue_on_failure;
         let isolated = draft.step.isolate_cookies;
         let enabled = draft.step.enabled;
@@ -247,16 +252,24 @@ impl ChainSheet {
                 toggle_chip(
                     "toggle-always-run",
                     "Cleanup",
-                    always_run,
+                    cleanup,
                     warning,
                     self.running,
-                    "Always run even if an earlier step fails (e.g. DELETE cleanup)",
+                    if graph {
+                        "Run in the bounded cleanup phase after the main workflow"
+                    } else {
+                        "Always run even if an earlier step fails (e.g. DELETE cleanup)"
+                    },
                     cx,
                 )
                 .when(!self.running, |el| {
                     el.on_click(cx.listener(move |view, _, _, cx| {
                         if let Some(step) = view.steps.get_mut(index) {
-                            step.step.always_run = !always_run;
+                            if graph {
+                                step.step.finalizer = !cleanup;
+                            } else {
+                                step.step.always_run = !cleanup;
+                            }
                             view.clear_results(cx);
                         }
                     }))
@@ -421,11 +434,8 @@ impl ChainSheet {
 
     fn collect_earlier_sources(&self, index: usize, cx: &App) -> Vec<EarlierValueSource> {
         let mut out = Vec::new();
-        for (source_idx, draft) in self.steps[..index]
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.step.enabled)
-        {
+        for source_idx in self.prerequisites(index) {
+            let draft = &self.steps[source_idx];
             let step_name = self
                 .requests
                 .iter()
@@ -528,7 +538,7 @@ impl ChainSheet {
             })
             .unwrap_or_default();
 
-        let header_action = if index > 0 && !earlier.is_empty() {
+        let header_action = if !earlier.is_empty() {
             let weak = cx.weak_entity();
             let default_var = missing_vars.first().cloned();
             let sources = earlier.clone();
@@ -539,52 +549,14 @@ impl ChainSheet {
                     .icon(svg_icon("icons/plus.svg").xsmall())
                     .label("Pick value")
                     .disabled(self.running || !draft.step.enabled)
-                    .dropdown_menu(move |mut menu, _, _| {
-                        for src in &sources {
-                            let (src, weak, default_var) =
-                                (src.clone(), weak.clone(), default_var.clone());
-                            let label = match &src {
-                                EarlierValueSource::ManualCapture { label, .. }
-                                | EarlierValueSource::DiscoveredJson { label, .. } => label.clone(),
-                            };
-                            menu = menu.item(PopupMenuItem::new(label).on_click(
-                                move |_, window, cx| {
-                                    let _ = weak.update(cx, |view, cx| {
-                                        let target = if let Some(var) = &default_var {
-                                            ChainInputTarget::Variable { name: var.clone() }
-                                        } else {
-                                            match &src {
-                                                EarlierValueSource::ManualCapture {
-                                                    capture_name,
-                                                    ..
-                                                } => ChainInputTarget::Variable {
-                                                    name: capture_name.clone(),
-                                                },
-                                                EarlierValueSource::DiscoveredJson {
-                                                    field,
-                                                    ..
-                                                } => {
-                                                    if field.pointer.contains("token") {
-                                                        ChainInputTarget::BearerToken
-                                                    } else {
-                                                        let guessed = field
-                                                            .pointer
-                                                            .rsplit('/')
-                                                            .next()
-                                                            .filter(|s| !s.is_empty())
-                                                            .unwrap_or("value")
-                                                            .to_owned();
-                                                        ChainInputTarget::Variable { name: guessed }
-                                                    }
-                                                }
-                                            }
-                                        };
-                                        apply_earlier_source(view, index, &src, target, window, cx);
-                                    });
-                                },
-                            ));
-                        }
-                        menu
+                    .dropdown_menu(move |menu, _, _| {
+                        add_earlier_source_items(
+                            menu,
+                            &sources,
+                            weak.clone(),
+                            index,
+                            default_var.clone(),
+                        )
                     })
                     .into_any_element(),
             )
@@ -638,34 +610,14 @@ impl ChainSheet {
                                 .xsmall()
                                 .label("Bind")
                                 .disabled(self.running)
-                                .dropdown_menu(move |mut menu, _, _| {
-                                    for src in &sources {
-                                        let (src, var_name, weak) =
-                                            (src.clone(), var_for_menu.clone(), weak.clone());
-                                        let label = match &src {
-                                            EarlierValueSource::ManualCapture { label, .. }
-                                            | EarlierValueSource::DiscoveredJson {
-                                                label, ..
-                                            } => label.clone(),
-                                        };
-                                        menu = menu.item(PopupMenuItem::new(label).on_click(
-                                            move |_, window, cx| {
-                                                let _ = weak.update(cx, |view, cx| {
-                                                    apply_earlier_source(
-                                                        view,
-                                                        index,
-                                                        &src,
-                                                        ChainInputTarget::Variable {
-                                                            name: var_name.clone(),
-                                                        },
-                                                        window,
-                                                        cx,
-                                                    );
-                                                });
-                                            },
-                                        ));
-                                    }
-                                    menu
+                                .dropdown_menu(move |menu, _, _| {
+                                    add_earlier_source_items(
+                                        menu,
+                                        &sources,
+                                        weak.clone(),
+                                        index,
+                                        Some(var_for_menu.clone()),
+                                    )
                                 }),
                         )
                     }),
@@ -807,12 +759,16 @@ impl ChainSheet {
         }
 
         if draft.inputs.is_empty() && missing_vars.is_empty() {
-            if index == 0 {
+            if self.prerequisites(index).is_empty() {
                 section = section.child(empty_hint(
-                    "First step — reads from project and environment variables.",
+                    if self.is_graph() {
+                        "No prerequisite steps — reads from project and environment variables."
+                    } else {
+                        "First step — reads from project and environment variables."
+                    },
                     cx,
                 ));
-            } else if earlier.is_empty() {
+            } else if earlier.is_empty() && !self.is_graph() {
                 section = section.child(
                     div()
                         .px_3()
@@ -1167,12 +1123,11 @@ impl ChainSheet {
     }
 
     fn render_step_details(&self, index: usize, cx: &Context<Self>) -> Option<AnyElement> {
-        let report = self.reports.get(index)?;
+        let report = self.reports.get(&index)?;
         let step = self.run_definition.as_ref()?.steps.get(index)?;
         let response = report.response.as_ref()?;
         let preview = self.previews.get(&index);
         let revealed = self.revealed_preview == Some(index);
-        let canceled = report.failure == Some(fastman_core::ChainFailure::Cancelled);
         let mut details = div()
             .flex()
             .flex_col()
@@ -1198,8 +1153,6 @@ impl ChainSheet {
                     .any(|failure| failure.rule_index == rule)
                 {
                     "Failed"
-                } else if canceled {
-                    "Not run"
                 } else {
                     "Passed"
                 };
@@ -1243,7 +1196,7 @@ impl ChainSheet {
     }
 
     fn render_inline_result_badge(&self, index: usize, cx: &App) -> Option<AnyElement> {
-        let Some(report) = self.reports.get(index) else {
+        let Some(report) = self.reports.get(&index) else {
             let state = self.pending_step_state(index);
             return (state != "Ready").then(|| div().text_xs().child(state).into_any_element());
         };
@@ -1282,7 +1235,7 @@ impl ChainSheet {
     }
 
     fn render_failure_banner(&self, index: usize, cx: &App) -> Option<AnyElement> {
-        let report = self.reports.get(index)?;
+        let report = self.reports.get(&index)?;
         let msg = if !report.assertion_failures.is_empty() {
             report
                 .assertion_failures
@@ -1318,6 +1271,53 @@ impl ChainSheet {
     }
 }
 
+fn add_earlier_source_items(
+    mut menu: gpui_kit::component::menu::PopupMenu,
+    sources: &[EarlierValueSource],
+    weak: WeakEntity<ChainSheet>,
+    index: usize,
+    fixed_var: Option<String>,
+) -> gpui_kit::component::menu::PopupMenu {
+    for src in sources {
+        let (src, weak, fixed_var) = (src.clone(), weak.clone(), fixed_var.clone());
+        let label = match &src {
+            EarlierValueSource::ManualCapture { label, .. }
+            | EarlierValueSource::DiscoveredJson { label, .. } => label.clone(),
+        };
+        menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
+            let _ = weak.update(cx, |view, cx| {
+                let target = if let Some(var) = &fixed_var {
+                    ChainInputTarget::Variable { name: var.clone() }
+                } else {
+                    match &src {
+                        EarlierValueSource::ManualCapture { capture_name, .. } => {
+                            ChainInputTarget::Variable {
+                                name: capture_name.clone(),
+                            }
+                        }
+                        EarlierValueSource::DiscoveredJson { field, .. } => {
+                            if field.pointer.contains("token") {
+                                ChainInputTarget::BearerToken
+                            } else {
+                                let guessed = field
+                                    .pointer
+                                    .rsplit('/')
+                                    .next()
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or("value")
+                                    .to_owned();
+                                ChainInputTarget::Variable { name: guessed }
+                            }
+                        }
+                    }
+                };
+                apply_earlier_source(view, index, &src, target, window, cx);
+            });
+        }));
+    }
+    menu
+}
+
 fn apply_earlier_source(
     view: &mut ChainSheet,
     index: usize,
@@ -1340,7 +1340,15 @@ fn apply_earlier_source(
                     capture_name: capture_name.clone(),
                     target,
                 };
-                step.inputs.push(InputDraft::new(binding, window, cx));
+                if let Some(existing) = step
+                    .inputs
+                    .iter_mut()
+                    .find(|input| input.build(cx).target == binding.target)
+                {
+                    *existing = InputDraft::new(binding, window, cx);
+                } else {
+                    step.inputs.push(InputDraft::new(binding, window, cx));
+                }
                 view.clear_results(cx);
             }
         }

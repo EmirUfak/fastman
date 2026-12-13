@@ -1,11 +1,15 @@
+mod graph;
+
 use crate::assertions::assertion_failures;
-use crate::captures::{MAX_CAPTURE_NAME_BYTES, MAX_CAPTURES, valid_json_pointer};
+use crate::captures::{MAX_CAPTURE_NAME_BYTES, MAX_CAPTURES, extract_captures, valid_json_pointer};
 use crate::security::{is_valid_header_name, is_valid_http_method};
 use crate::template::inspect_request;
 use crate::{AssertionRule, Auth, CaptureSource, ChainInputTarget, ChainStep, RequestChain};
 use crate::{
     CaptureFailure, ChainRunContext, ChainRunError, HttpEngine, HttpError, Project, SecretStore,
 };
+use graph::Graph;
+pub use graph::restrict_chain_to_step;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::future::{Future, pending};
@@ -17,18 +21,37 @@ const MAX_RUN_TIME: Duration = Duration::from_secs(300);
 
 /// Check the saved links independently of the execution environment.
 pub fn validate_chain_inputs(chain: &RequestChain) -> Result<(), ChainExecutionError> {
-    input_sources(chain).map(|_| ())
+    if chain.steps.len() > MAX_CHAIN_STEPS {
+        return Err(ChainExecutionError::InvalidLength);
+    }
+    let graph = Graph::build(chain)?;
+    input_sources(chain, graph.as_ref()).map(|_| ())
 }
 
-fn input_sources(chain: &RequestChain) -> Result<BTreeSet<(String, String)>, ChainExecutionError> {
-    let mut step_ids = BTreeSet::new();
-    let mut earlier: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+pub(super) fn validate_unique_step_ids(
+    chain: &RequestChain,
+) -> Result<BTreeMap<&str, usize>, ChainExecutionError> {
+    let mut indices = BTreeMap::new();
+    for (index, step) in chain.steps.iter().enumerate() {
+        if step.id.is_empty() || indices.insert(step.id.as_str(), index).is_some() {
+            return Err(ChainExecutionError::InvalidStep {
+                index,
+                reason: "missing or duplicate step ID",
+            });
+        }
+    }
+    Ok(indices)
+}
+
+fn input_sources(
+    chain: &RequestChain,
+    graph: Option<&Graph>,
+) -> Result<BTreeSet<(String, String)>, ChainExecutionError> {
+    validate_unique_step_ids(chain)?;
+    let mut earlier = BTreeMap::new();
     let mut sources = BTreeSet::new();
     for (index, step) in chain.steps.iter().enumerate() {
         let invalid = |reason| ChainExecutionError::InvalidStep { index, reason };
-        if step.id.is_empty() || !step_ids.insert(step.id.as_str()) {
-            return Err(invalid("missing or duplicate step ID"));
-        }
         if !step.enabled {
             continue;
         }
@@ -42,10 +65,26 @@ fn input_sources(chain: &RequestChain) -> Result<BTreeSet<(String, String)>, Cha
             {
                 return Err(invalid("invalid input variable name"));
             }
-            let Some(captures) = earlier.get(input.source_step_id.as_str()) else {
-                return Err(invalid("input must come from an earlier enabled node"));
+            let producer = if let Some(graph) = graph {
+                graph.ancestors[index]
+                    .iter()
+                    .map(|&source| &chain.steps[source])
+                    .find(|source| source.id == input.source_step_id)
+            } else {
+                earlier.get(input.source_step_id.as_str()).copied()
             };
-            if !captures.contains(input.capture_name.as_str()) {
+            let producer = producer.ok_or_else(|| {
+                invalid(if graph.is_some() {
+                    "input must come from an enabled prerequisite"
+                } else {
+                    "input must come from an earlier enabled node"
+                })
+            })?;
+            if !producer
+                .captures
+                .iter()
+                .any(|rule| rule.name == input.capture_name)
+            {
                 return Err(invalid("input refers to a missing output"));
             }
             sources.insert((input.source_step_id.clone(), input.capture_name.clone()));
@@ -74,35 +113,36 @@ fn input_sources(chain: &RequestChain) -> Result<BTreeSet<(String, String)>, Cha
                 return Err(invalid("invalid, duplicate, or too many capture rules"));
             }
         }
-        for rule in &step.assertions {
-            let invalid_rule = match rule {
-                AssertionRule::JsonField { pointer, .. }
-                | AssertionRule::JsonFieldExists { pointer }
-                | AssertionRule::JsonFieldType { pointer, .. }
-                | AssertionRule::JsonNumber { pointer, .. }
-                | AssertionRule::JsonStringContains { pointer, .. } => !valid_json_pointer(pointer),
-                AssertionRule::StatusRange { min, max } => {
-                    min > max || !(100..=999).contains(min) || !(100..=999).contains(max)
-                }
-                AssertionRule::Header { name, .. } | AssertionRule::HeaderPresent { name } => {
-                    !is_valid_header_name(name)
-                }
-                AssertionRule::Status { expected } => !(100..=999).contains(expected),
-                AssertionRule::BodySize { .. } | AssertionRule::Latency { .. } => false,
-            };
-            if invalid_rule {
+        for rule in step
+            .assertions
+            .iter()
+            .chain(step.condition.iter().map(|condition| &condition.assertion))
+        {
+            if !valid_assertion(rule) {
                 return Err(invalid("invalid assertion rule"));
             }
         }
-        earlier.insert(
-            step.id.as_str(),
-            step.captures
-                .iter()
-                .map(|rule| rule.name.as_str())
-                .collect::<BTreeSet<_>>(),
-        );
+        earlier.insert(step.id.as_str(), step);
     }
     Ok(sources)
+}
+
+fn valid_assertion(rule: &AssertionRule) -> bool {
+    match rule {
+        AssertionRule::JsonField { pointer, .. }
+        | AssertionRule::JsonFieldExists { pointer }
+        | AssertionRule::JsonFieldType { pointer, .. }
+        | AssertionRule::JsonNumber { pointer, .. }
+        | AssertionRule::JsonStringContains { pointer, .. } => valid_json_pointer(pointer),
+        AssertionRule::StatusRange { min, max } => {
+            min <= max && (100..=999).contains(min) && (100..=999).contains(max)
+        }
+        AssertionRule::Header { name, .. } | AssertionRule::HeaderPresent { name } => {
+            is_valid_header_name(name)
+        }
+        AssertionRule::Status { expected } => (100..=999).contains(expected),
+        AssertionRule::BodySize { .. } | AssertionRule::Latency { .. } => true,
+    }
 }
 
 fn valid_capture_name(name: &str) -> bool {
@@ -139,6 +179,7 @@ fn bind_auth(auth: &mut Auth, target: &ChainInputTarget, value: String) {
 pub enum ChainExecutionError {
     UnknownChain,
     InvalidLength,
+    UnsupportedVersion,
     InvalidStep { index: usize, reason: &'static str },
     Context(ChainRunError),
     Session,
@@ -148,6 +189,9 @@ impl fmt::Display for ChainExecutionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::UnknownChain => f.write_str("chain does not exist or its ID is ambiguous"),
+            Self::UnsupportedVersion => {
+                f.write_str("unsupported chain version or graph fields require v2")
+            }
             Self::InvalidLength => {
                 write!(
                     f,
@@ -225,6 +269,11 @@ pub struct ChainResponsePreview {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChainStepReport {
+    pub step_id: String,
+    pub definition_index: usize,
+    /// Zero-based terminal event order, including skipped and disabled steps.
+    pub completion_index: usize,
+    pub finalizer: bool,
     pub outcome: ChainStepOutcome,
     pub failure: Option<ChainFailure>,
     pub elapsed: Duration,
@@ -237,7 +286,7 @@ pub struct ChainStepReport {
     pub assertion_failures: Vec<crate::AssertionFailure>,
 }
 
-/// Execute a project chain in definition order. Outcomes align with step indices.
+/// Execute a project chain. Outcomes align with definition indices.
 /// Destinations must be known before execution; captures may fill URL paths or
 /// queries, but must not be needed to construct the origin.
 pub async fn run_chain(
@@ -267,9 +316,8 @@ pub async fn run_chain(
     .collect())
 }
 
-/// Outcomes align with definition indices. Resolving `cancel` stops the active
-/// request and skips subsequent enabled steps. Dropping the run future also
-/// releases its session. Neither action can undo server-side effects.
+/// Outcomes align with definition indices. Cancellation stops active requests.
+/// Graph finalizers have a separate budget. Dropping the future stops both phases.
 pub async fn run_chain_with_report(
     project: &Project,
     chain_id: &str,
@@ -278,53 +326,6 @@ pub async fn run_chain_with_report(
     options: ChainRunOptions<'_>,
     cancel: impl Future<Output = ()>,
 ) -> Result<Vec<ChainStepReport>, ChainExecutionError> {
-    run_chain_with_progress(
-        project,
-        chain_id,
-        env_id,
-        secret_store,
-        options,
-        cancel,
-        |_| {},
-    )
-    .await
-}
-
-/// Report each finished step in order, including disabled and skipped steps.
-pub async fn run_chain_with_progress(
-    project: &Project,
-    chain_id: &str,
-    env_id: Option<&str>,
-    secret_store: &dyn SecretStore,
-    options: ChainRunOptions<'_>,
-    cancel: impl Future<Output = ()>,
-    mut progress: impl FnMut(&ChainStepReport),
-) -> Result<Vec<ChainStepReport>, ChainExecutionError> {
-    run_chain_observed(
-        project,
-        chain_id,
-        env_id,
-        secret_store,
-        options,
-        cancel,
-        |report, _| {
-            progress(report);
-        },
-    )
-    .await
-}
-
-/// Like `run_chain_with_progress`, with an in-process view of the live response.
-/// Callers must keep response data out of logs and persisted reports.
-pub async fn run_chain_observed(
-    project: &Project,
-    chain_id: &str,
-    env_id: Option<&str>,
-    secret_store: &dyn SecretStore,
-    options: ChainRunOptions<'_>,
-    cancel: impl Future<Output = ()>,
-    progress: impl FnMut(&ChainStepReport, Option<&crate::HttpResponse>),
-) -> Result<Vec<ChainStepReport>, ChainExecutionError> {
     run_chain_controlled(
         project,
         chain_id,
@@ -332,7 +333,7 @@ pub async fn run_chain_observed(
         secret_store,
         options,
         cancel,
-        (|_| async {}, progress),
+        (|_| async {}, |_, _| {}),
     )
     .await
 }
@@ -348,12 +349,19 @@ pub fn validate_chain_run(
     prepare_chain(project, chain_id, env_id, secret_store, options).map(|_| ())
 }
 
+pub(super) struct PlannedStep {
+    pub(super) step: ChainStep,
+    pub(super) request: crate::ApiRequest,
+    pub(super) origin: Option<String>,
+    pub(super) capture_indices: Vec<usize>,
+}
+
 struct PreparedChain<'a> {
     chain: &'a RequestChain,
     context: ChainRunContext,
-    sources: BTreeSet<(String, String)>,
     engine: HttpEngine,
-    plan: Vec<(ChainStep, crate::ApiRequest, Option<String>)>,
+    plan: Vec<PlannedStep>,
+    graph: Option<Graph>,
 }
 
 fn prepare_chain<'a>(
@@ -372,28 +380,43 @@ fn prepare_chain<'a>(
         return Err(ChainExecutionError::InvalidLength);
     }
     let mut context = ChainRunContext::new(project, env_id, secret_store)?;
-    let sources = input_sources(chain)?;
+    let graph = Graph::build(chain)?;
+    let sources = input_sources(chain, graph.as_ref())?;
     context.retain_sources(sources.clone());
     let engine = HttpEngine::for_chain(options.primary_origin, options.trusted_origins)
         .map_err(|_| ChainExecutionError::Session)?;
     let mut available = context.resolved_variables().values;
-    let mut step_ids = BTreeSet::new();
     let mut capture_names = BTreeSet::new();
     let mut plan = Vec::with_capacity(chain.steps.len());
     for (index, step) in chain.steps.iter().enumerate() {
         let invalid = |reason| ChainExecutionError::InvalidStep { index, reason };
-        if step.id.is_empty() || !step_ids.insert(&step.id) {
-            return Err(invalid("missing or duplicate step ID"));
-        }
         let request = project
             .find_request(&step.request_id)
             .ok_or_else(|| invalid("request reference does not exist"))?;
         if !step.enabled {
-            plan.push((step.clone(), request.clone(), None));
+            plan.push(PlannedStep {
+                step: step.clone(),
+                request: request.clone(),
+                origin: None,
+                capture_indices: Vec::new(),
+            });
             continue;
         }
         let mut inspection_request = request.clone();
         let mut step_variables = available.clone();
+        if let Some(graph) = &graph {
+            for (name, &producer) in &graph.writers {
+                step_variables.remove(name);
+                if graph.ancestors[index].contains(&producer)
+                    && chain.steps[producer]
+                        .captures
+                        .iter()
+                        .any(|rule| rule.name == *name && rule.required)
+                {
+                    step_variables.insert(name.clone(), "fastman-capture".into());
+                }
+            }
+        }
         if step
             .inputs
             .iter()
@@ -440,35 +463,46 @@ fn prepare_chain<'a>(
                 .map_err(|_| invalid("upload directory or destination origin is not approved"))?;
         }
         let mut step = step.clone();
-        step.captures.retain(|rule| {
-            !matches!(rule.source, CaptureSource::LinkedJsonField { .. })
+        let mut capture_indices = Vec::with_capacity(step.captures.len());
+        let mut retained = Vec::with_capacity(step.captures.len());
+        for (rule_index, rule) in step.captures.into_iter().enumerate() {
+            if !matches!(rule.source, CaptureSource::LinkedJsonField { .. })
                 || sources.contains(&(step.id.clone(), rule.name.clone()))
-        });
+            {
+                capture_indices.push(rule_index);
+                retained.push(rule);
+            }
+        }
+        step.captures = retained;
         let mut names = BTreeSet::new();
         for rule in &step.captures {
             if !valid_capture_name(&rule.name) || !names.insert(&rule.name) {
                 return Err(invalid("invalid or duplicate capture name"));
             }
             capture_names.insert(rule.name.clone());
-            if rule.required && !matches!(rule.source, CaptureSource::LinkedJsonField { .. }) {
+            if graph.is_none()
+                && rule.required
+                && !matches!(rule.source, CaptureSource::LinkedJsonField { .. })
+            {
                 available.insert(rule.name.clone(), "fastman-capture".into());
             }
         }
         if capture_names.len() > MAX_CAPTURES {
             return Err(invalid("chain exceeds capture limit"));
         }
-        plan.push((
+        plan.push(PlannedStep {
             step,
-            request.clone(),
-            Some(url.origin().ascii_serialization()),
-        ));
+            request: request.clone(),
+            origin: Some(url.origin().ascii_serialization()),
+            capture_indices,
+        });
     }
     Ok(PreparedChain {
         chain,
         context,
-        sources,
         engine,
         plan,
+        graph,
     })
 }
 
@@ -481,179 +515,240 @@ pub async fn run_chain_controlled<BeforeStep: Future<Output = ()>>(
     secret_store: &dyn SecretStore,
     options: ChainRunOptions<'_>,
     cancel: impl Future<Output = ()>,
+    hooks: (
+        impl FnMut(usize) -> BeforeStep,
+        impl FnMut(&ChainStepReport, Option<&crate::HttpResponse>),
+    ),
+) -> Result<Vec<ChainStepReport>, ChainExecutionError> {
+    run_chain_interruptible(
+        project,
+        chain_id,
+        env_id,
+        secret_store,
+        options,
+        (cancel, pending()),
+        hooks,
+    )
+    .await
+}
+
+/// The second interrupt stops cleanup. Legacy runs only use the first interrupt.
+pub async fn run_chain_interruptible<BeforeStep: Future<Output = ()>>(
+    project: &Project,
+    chain_id: &str,
+    env_id: Option<&str>,
+    secret_store: &dyn SecretStore,
+    options: ChainRunOptions<'_>,
+    (cancel, stop_cleanup): (impl Future<Output = ()>, impl Future<Output = ()>),
     (mut before_step, mut progress): (
         impl FnMut(usize) -> BeforeStep,
         impl FnMut(&ChainStepReport, Option<&crate::HttpResponse>),
     ),
 ) -> Result<Vec<ChainStepReport>, ChainExecutionError> {
     let deadline = Instant::now() + options.timeout.min(MAX_RUN_TIME);
+    let mut prepared = prepare_chain(project, chain_id, env_id, secret_store, &options)?;
+    if let Some(graph) = prepared.graph.take() {
+        return Ok(graph
+            .run(
+                prepared,
+                deadline,
+                options.fail_on_http_error,
+                (cancel, stop_cleanup),
+                (before_step, progress),
+            )
+            .await);
+    }
     let deadline_timer = sleep_until(deadline);
     tokio::pin!(cancel, deadline_timer);
     let PreparedChain {
         chain,
         mut context,
-        sources,
         engine,
         plan,
-    } = prepare_chain(project, chain_id, env_id, secret_store, &options)?;
+        ..
+    } = prepared;
 
     let mut stopped = false;
     let mut aborted = false;
     let mut unavailable_captures = BTreeSet::new();
     let mut outcomes = Vec::with_capacity(plan.len());
-    for (step, request, origin) in plan {
-        let mut started = Instant::now();
-        let mut failure = None;
-        let mut preview = None;
-        let mut captures = Vec::new();
-        let mut capture_types = Vec::new();
+    for (index, planned) in plan.into_iter().enumerate() {
+        let mut report = ChainStepReport::new(index, index, &planned.step);
+        let mut started = None;
         let mut received = None;
-        let mut checks = Vec::new();
-        let outcome = match origin {
-            None => ChainStepOutcome::Disabled,
-            Some(_) if aborted || (stopped && !step.always_run) => ChainStepOutcome::Skipped,
-            Some(origin) => {
-                let send = async {
-                    before_step(outcomes.len()).await;
-                    started = Instant::now();
-                    if Instant::now() >= deadline {
-                        return Err(ChainFailure::RunTimeout);
-                    }
-                    send_step(
-                        &engine,
-                        &context,
-                        request,
-                        &step,
-                        &origin,
-                        &unavailable_captures,
-                    )
-                    .await
-                };
-                let result = tokio::select! {
-                    biased;
-                    () = &mut cancel => Err(ChainFailure::Cancelled),
-                    () = &mut deadline_timer => Err(ChainFailure::RunTimeout),
-                    result = send => result,
-                };
-                match result {
-                    Ok(response) => {
-                        preview = Some(ChainResponsePreview {
-                            status: response.status,
-                            captured_bytes: response.captured_bytes,
-                            decoded_bytes_observed: response.decoded_bytes_observed,
-                            transfer_limited: response.transfer_limited,
-                            truncated: response.truncated,
-                        });
-                        let status = response.status;
-                        checks.extend(assertion_failures(&step.assertions, &response));
-                        let checked = if let Some(first) = checks.first() {
-                            Err(ChainRunError::Capture(CaptureFailure::Assertion(
-                                first.clone(),
-                            )))
-                        } else if options.fail_on_http_error
-                            && (400..600).contains(&status)
-                            && !step.assertions.iter().any(|rule| {
-                                matches!(
-                                    rule,
-                                    AssertionRule::Status { .. }
-                                        | AssertionRule::StatusRange { .. }
-                                )
-                            })
-                        {
-                            Err(ChainRunError::UnexpectedHttpStatus(status))
-                        } else {
-                            context.commit_step_captures(&step, &response)
-                        };
-                        received = Some(response);
-                        match checked {
-                            _ if Instant::now() >= deadline => {
-                                failure = Some(ChainFailure::RunTimeout);
-                                ChainStepOutcome::RequestFailed
-                            }
-                            Ok(()) => {
-                                captures.extend(
-                                    chain.steps[outcomes.len()]
-                                        .captures
-                                        .iter()
-                                        .enumerate()
-                                        .filter_map(|(index, rule)| {
-                                            let active = !matches!(
-                                                rule.source,
-                                                CaptureSource::LinkedJsonField { .. }
-                                            ) || sources
-                                                .contains(&(step.id.clone(), rule.name.clone()));
-                                            if active {
-                                                let kind = context
-                                                    .step_capture_type(&step.id, &rule.name)?;
-                                                capture_types.push(kind);
-                                                Some(index)
-                                            } else {
-                                                None
-                                            }
-                                        }),
-                                );
-                                ChainStepOutcome::Passed { status }
-                            }
-                            Err(error) => {
-                                failure = Some(match &error {
-                                    ChainRunError::UnexpectedHttpStatus(_) => {
-                                        ChainFailure::HttpStatusPolicy
-                                    }
-                                    ChainRunError::Capture(CaptureFailure::Assertion(_)) => {
-                                        ChainFailure::Assertion
-                                    }
-                                    _ => ChainFailure::Capture,
-                                });
-                                ChainStepOutcome::CheckFailed(error)
-                            }
-                        }
-                    }
-                    Err(reason) => {
-                        failure = Some(reason);
-                        ChainStepOutcome::RequestFailed
-                    }
+        if let Some(origin) = planned.origin.as_deref()
+            && !aborted
+            && (!stopped || planned.step.always_run)
+        {
+            let step = &planned.step;
+            let request = planned.request.clone();
+            let send = async {
+                before_step(index).await;
+                if Instant::now() >= deadline {
+                    return Err(ChainFailure::RunTimeout);
                 }
-            }
-        };
-        if matches!(
-            failure,
+                started = Some(Instant::now());
+                send_step(
+                    &engine,
+                    &context,
+                    request,
+                    step,
+                    origin,
+                    &unavailable_captures,
+                )
+                .await
+            };
+            let result = tokio::select! {
+                biased;
+                () = &mut cancel => Err(ChainFailure::Cancelled),
+                () = &mut deadline_timer => Err(ChainFailure::RunTimeout),
+                result = send => result,
+            };
+            received = report.finish(
+                result,
+                &mut context,
+                &planned,
+                &chain.steps[index],
+                deadline,
+                options.fail_on_http_error,
+            );
+        }
+        report.elapsed = started.map_or(Duration::ZERO, |start| start.elapsed());
+        aborted |= matches!(
+            report.failure,
             Some(ChainFailure::Cancelled | ChainFailure::RunTimeout)
+        );
+        stopped |= report.failure.is_some() && !planned.step.continue_on_failure;
+        if !matches!(
+            report.outcome,
+            ChainStepOutcome::Disabled | ChainStepOutcome::Passed { .. }
         ) {
-            aborted = true;
+            unavailable_captures.extend(
+                planned
+                    .step
+                    .captures
+                    .iter()
+                    .filter(|rule| !matches!(rule.source, CaptureSource::LinkedJsonField { .. }))
+                    .map(|rule| rule.name.clone()),
+            );
         }
-        if step.continue_on_failure && failure.is_some() {
-            unavailable_captures.extend(step.captures.iter().filter_map(|rule| {
-                (!matches!(rule.source, CaptureSource::LinkedJsonField { .. }))
-                    .then_some(rule.name.clone())
-            }));
-        }
-        for &index in &captures {
-            let rule = &chain.steps[outcomes.len()].captures[index];
+        for &capture in &report.captures {
+            let rule = &chain.steps[index].captures[capture];
             if !matches!(rule.source, CaptureSource::LinkedJsonField { .. }) {
                 unavailable_captures.remove(&rule.name);
             }
         }
-        stopped |= failure.is_some() && !step.continue_on_failure;
-        let report = ChainStepReport {
-            elapsed: if matches!(
-                outcome,
-                ChainStepOutcome::Disabled | ChainStepOutcome::Skipped
-            ) {
-                Duration::ZERO
-            } else {
-                started.elapsed()
-            },
-            outcome,
-            failure,
-            response: preview,
-            captures,
-            capture_types,
-            assertion_failures: checks,
-        };
         progress(&report, received.as_ref());
         outcomes.push(report);
     }
     Ok(outcomes)
+}
+
+impl ChainStepReport {
+    fn new(index: usize, completion_index: usize, step: &ChainStep) -> Self {
+        Self {
+            step_id: step.id.clone(),
+            definition_index: index,
+            completion_index,
+            finalizer: step.finalizer,
+            outcome: if step.enabled {
+                ChainStepOutcome::Skipped
+            } else {
+                ChainStepOutcome::Disabled
+            },
+            failure: None,
+            elapsed: Duration::ZERO,
+            response: None,
+            captures: Vec::new(),
+            capture_types: Vec::new(),
+            assertion_failures: Vec::new(),
+        }
+    }
+
+    fn request_failed(&mut self, failure: ChainFailure) {
+        self.failure = Some(failure);
+        self.outcome = ChainStepOutcome::RequestFailed;
+    }
+
+    fn finish(
+        &mut self,
+        result: Result<crate::HttpResponse, ChainFailure>,
+        context: &mut ChainRunContext,
+        planned: &PlannedStep,
+        original: &ChainStep,
+        deadline: Instant,
+        fail_on_http_error: bool,
+    ) -> Option<crate::HttpResponse> {
+        let step = &planned.step;
+        let capture_indices = &planned.capture_indices;
+        let response = match result {
+            Ok(response) => response,
+            Err(failure) => {
+                self.request_failed(failure);
+                return None;
+            }
+        };
+        let status = response.status;
+        self.response = Some(ChainResponsePreview {
+            status,
+            captured_bytes: response.captured_bytes,
+            decoded_bytes_observed: response.decoded_bytes_observed,
+            transfer_limited: response.transfer_limited,
+            truncated: response.truncated,
+        });
+        self.assertion_failures
+            .extend(assertion_failures(&step.assertions, &response));
+        let checked = if let Some(first) = self.assertion_failures.first() {
+            Err(ChainRunError::Capture(CaptureFailure::Assertion(
+                first.clone(),
+            )))
+        } else if fail_on_http_error
+            && (400..600).contains(&status)
+            && !step.assertions.iter().any(|rule| {
+                matches!(
+                    rule,
+                    AssertionRule::Status { .. } | AssertionRule::StatusRange { .. }
+                )
+            })
+        {
+            Err(ChainRunError::UnexpectedHttpStatus(status))
+        } else {
+            extract_captures(step, &response)
+                .map_err(|failure| match failure {
+                    CaptureFailure::Extraction { rule_index, reason } => {
+                        CaptureFailure::Extraction {
+                            rule_index: capture_indices
+                                .get(rule_index)
+                                .copied()
+                                .unwrap_or(rule_index),
+                            reason,
+                        }
+                    }
+                    other => other,
+                })
+                .map_err(ChainRunError::from)
+        };
+        if Instant::now() >= deadline {
+            self.request_failed(ChainFailure::RunTimeout);
+        } else if let Err(error) = checked.and_then(|staged| context.publish_captures(step, staged))
+        {
+            self.failure = Some(match error {
+                ChainRunError::UnexpectedHttpStatus(_) => ChainFailure::HttpStatusPolicy,
+                ChainRunError::Capture(CaptureFailure::Assertion(_)) => ChainFailure::Assertion,
+                _ => ChainFailure::Capture,
+            });
+            self.outcome = ChainStepOutcome::CheckFailed(error);
+        } else {
+            for (index, rule) in original.captures.iter().enumerate() {
+                if let Some(kind) = context.step_capture_type(&step.id, &rule.name) {
+                    self.captures.push(index);
+                    self.capture_types.push(kind);
+                }
+            }
+            self.outcome = ChainStepOutcome::Passed { status };
+        }
+        Some(response)
+    }
 }
 
 async fn send_step(
@@ -742,8 +837,7 @@ mod tests {
                 inputs: vec![],
                 isolate_cookies: false,
                 always_run: false,
-                continue_on_failure: false,
-                captures: vec![],
+                ..ChainStep::new(&request.id)
             })
             .collect();
         project.collections[0].requests.push(request);
@@ -903,6 +997,7 @@ mod tests {
             assert_eq!(report[0].outcome, ChainStepOutcome::Passed { status: 200 });
             if cancel_run {
                 assert_eq!(report[1].failure, Some(ChainFailure::Cancelled));
+                assert_eq!(report[1].elapsed, Duration::ZERO);
                 assert!(
                     tokio::time::timeout(Duration::from_millis(30), listener.accept())
                         .await
@@ -1052,8 +1147,7 @@ mod tests {
             inputs: Vec::new(),
             isolate_cookies: false,
             always_run: false,
-            continue_on_failure: false,
-            captures: Vec::new(),
+            ..ChainStep::new(&request.id)
         };
         let mut first = step(0, &login);
         first.captures.push(CaptureRule {

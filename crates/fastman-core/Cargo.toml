@@ -26,4 +26,4 @@ libc = "0.2"
 
 [dev-dependencies]
 flate2 = "1.1.11"
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "io-util", "time", "sync"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "io-util", "time", "sync", "test-util"] }

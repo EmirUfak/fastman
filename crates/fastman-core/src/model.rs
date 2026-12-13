@@ -8,7 +8,7 @@ use std::{
 use uuid::Uuid;
 
 pub const SCHEMA_VERSION: u32 = 1;
-pub const CHAIN_SCHEMA_VERSION: u32 = 1;
+pub const CHAIN_SCHEMA_VERSION: u32 = 2;
 pub const MAX_FOLDER_DEPTH: usize = 32;
 
 fn new_id() -> String {
@@ -427,15 +427,21 @@ pub struct RequestChain {
 }
 
 fn default_chain_version() -> u32 {
-    CHAIN_SCHEMA_VERSION
+    1
 }
 
 impl RequestChain {
+    pub fn is_graph(&self) -> bool {
+        self.steps
+            .iter()
+            .any(|step| step.depends_on.is_some() || step.condition.is_some() || step.finalizer)
+    }
+
     pub fn new(name: impl Into<String>) -> Self {
         Self {
             id: new_id(),
             name: name.into(),
-            version: CHAIN_SCHEMA_VERSION,
+            version: default_chain_version(),
             steps: Vec::new(),
         }
     }
@@ -462,6 +468,14 @@ pub struct ChainStep {
     /// Let independent later steps run after this step fails.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub continue_on_failure: bool,
+    /// V2: omitted follows the preceding enabled step in this phase; empty starts a branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depends_on: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub condition: Option<ChainCondition>,
+    /// V2: run in the bounded cleanup phase.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub finalizer: bool,
 }
 
 impl ChainStep {
@@ -476,8 +490,18 @@ impl ChainStep {
             isolate_cookies: false,
             always_run: false,
             continue_on_failure: false,
+            depends_on: None,
+            condition: None,
+            finalizer: false,
         }
     }
+}
+
+/// Run only when a successful prerequisite's response passes this check.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChainCondition {
+    pub source_step_id: String,
+    pub assertion: AssertionRule,
 }
 
 /// Bind an earlier node's output to this step only.

@@ -11,6 +11,6 @@ categories.workspace = true
 [dependencies]
 fastman-core = { path = "../../crates/fastman-core" }
 anyhow.workspace = true
-tokio = { workspace = true, features = ["macros", "rt", "signal"] }
+tokio = { workspace = true, features = ["macros", "rt", "signal", "sync"] }
 serde_json.workspace = true
 tempfile.workspace = true

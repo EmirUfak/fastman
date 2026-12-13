@@ -138,7 +138,7 @@ impl Render for ChainCanvas {
         for index in 0..sheet.steps.len() {
             let from_x = origin_x + index as f32 * step_pitch + node_w;
             let to_x = origin_x + (index + 1) as f32 * step_pitch;
-            let report = sheet.reports.get(index);
+            let report = sheet.reports.get(&index);
             let is_last_to_add = index + 1 == sheet.steps.len();
             let (color, active) = if is_last_to_add {
                 (border.opacity(0.75), false)
@@ -164,6 +164,7 @@ impl Render for ChainCanvas {
         }
 
         // Build orthogonal data-flow wires above nodes (3 GPU quads each)
+        let is_graph = sheet.is_graph();
         let mut data_wires = Vec::new();
         let mut lane = 0usize;
         for (target_idx, draft) in sheet.steps.iter().enumerate() {
@@ -171,7 +172,7 @@ impl Render for ChainCanvas {
             for input in &draft.inputs {
                 if let Some(&source_idx) =
                     step_index_by_id.get(input.binding.source_step_id.as_str())
-                    && source_idx < target_idx
+                    && ((is_graph && source_idx != target_idx) || source_idx < target_idx)
                     && seen_sources.insert(source_idx)
                 {
                     let from_x = origin_x + source_idx as f32 * step_pitch + node_w * 0.78;
@@ -231,7 +232,8 @@ impl Render for ChainCanvas {
                     let t = 1.6;
                     let left_h = (wire.from_y - wire.top_y).max(0.0);
                     let right_h = (wire.to_y - wire.top_y).max(0.0);
-                    let span_w = (wire.to_x - wire.from_x).max(0.0);
+                    let span_x = wire.from_x.min(wire.to_x);
+                    let span_w = (wire.to_x - wire.from_x).abs();
                     window.paint_quad(fill(
                         Bounds {
                             origin: point(
@@ -245,7 +247,7 @@ impl Render for ChainCanvas {
                     window.paint_quad(fill(
                         Bounds {
                             origin: point(
-                                bounds.origin.x + px(wire.from_x),
+                                bounds.origin.x + px(span_x),
                                 bounds.origin.y + px(wire.top_y),
                             ),
                             size: size(px(span_w), px(t)),
@@ -287,7 +289,7 @@ impl Render for ChainCanvas {
             let x = origin_x + index as f32 * step_pitch;
             let y = origin_y;
             let request = request_by_id.get(draft.step.request_id.as_str()).copied();
-            let report = sheet.reports.get(index);
+            let report = sheet.reports.get(&index);
             let state = report.map_or(
                 if !draft.step.enabled {
                     "Disabled"
@@ -302,7 +304,7 @@ impl Render for ChainCanvas {
                 Some(ChainStepOutcome::Passed { .. }) => success,
                 Some(ChainStepOutcome::RequestFailed | ChainStepOutcome::CheckFailed(_)) => danger,
                 _ if matches!(state, "Running" | "Paused") => info,
-                _ if draft.step.always_run => warning,
+                _ if draft.step.always_run || draft.step.finalizer => warning,
                 _ => muted,
             };
             let title = request.map_or(
@@ -373,7 +375,7 @@ impl Render for ChainCanvas {
                             .into_any_element(),
                     );
                 }
-                if draft.step.always_run {
+                if draft.step.always_run || draft.step.finalizer {
                     chips.push(
                         div()
                             .px_1p5()
@@ -634,12 +636,12 @@ impl Render for ChainCanvas {
         // Summary floating pill
         let passed = sheet
             .reports
-            .iter()
+            .values()
             .filter(|r| matches!(r.outcome, ChainStepOutcome::Passed { .. }))
             .count();
         let failed = sheet
             .reports
-            .iter()
+            .values()
             .filter(|r| {
                 matches!(
                     r.outcome,
@@ -647,7 +649,7 @@ impl Render for ChainCanvas {
                 )
             })
             .count();
-        let total_ms: u128 = sheet.reports.iter().map(|r| r.elapsed.as_millis()).sum();
+        let total_ms: u128 = sheet.reports.values().map(|r| r.elapsed.as_millis()).sum();
         let has_reports = !sheet.reports.is_empty();
 
         let summary_pill = div()
@@ -683,13 +685,11 @@ impl Render for ChainCanvas {
                     .child(div().text_color(muted).child(format!("{total_ms} ms")))
             })
             .when(running, |el| {
-                el.child(div().text_color(info).child(
-                    if matches!(sheet.activity, Some(super::StepActivity::Paused(_))) {
-                        "Paused"
-                    } else {
-                        "Running…"
-                    },
-                ))
+                el.child(div().text_color(info).child(if sheet.is_paused() {
+                    "Paused"
+                } else {
+                    "Running…"
+                }))
             });
 
         // Bottom-left zoom controls pill

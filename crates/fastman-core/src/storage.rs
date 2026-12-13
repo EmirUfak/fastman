@@ -1301,11 +1301,11 @@ mod tests {
         fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
 
         let loaded = store.load(&project.id).unwrap();
-        assert_eq!(loaded.chains[0].version, CHAIN_SCHEMA_VERSION);
+        assert_eq!(loaded.chains[0].version, 1);
         store.save(&loaded).unwrap();
         let migrated: serde_json::Value =
             serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        assert_eq!(migrated["chains"][0]["version"], CHAIN_SCHEMA_VERSION);
+        assert_eq!(migrated["chains"][0]["version"], 1);
     }
 
     #[test]

@@ -103,7 +103,7 @@ cargo run -p fastman-cli -- chain run --project <project-uuid> --chain <chain-uu
 
 `chain run --json` writes one JSON result to stdout. Schema version 1 has `schema_version`, `outcome` (`passed`, `failed`, or `cancelled`), `exit_code`, and `steps` in definition order. Each step contains its zero-based index, state, elapsed milliseconds, failure category, and any redacted check details and response metadata. A successful validation uses outcome `valid` and an empty step array. Configuration errors include an `error` field and an empty step array. Use `--report <new-file>` to atomically save the run result after execution; the destination must not already exist. Reports omit raw URLs, bodies, cookies, and secret values.
 
-Exit codes: `0` passed; `2` configuration or policy; `3` transport, timeout, or cancellation; `4` assertion or HTTP status policy; `5` capture or missing dependency. The first step failure determines the exit code. Ctrl-C cancels the active request and skips later steps, including cleanup, without undoing effects on the server. `--fail-on-http-error` reports `http_status_policy` for HTTP 4xx/5xx when no explicit status assertion is present.
+Exit codes: `0` passed; `2` configuration or policy; `3` transport, timeout, or cancellation; `4` assertion or HTTP status policy; `5` capture or missing dependency. The first primary failure in definition order determines the exit code; cleanup failures determine it only when the primary steps did not fail. `--fail-on-http-error` reports `http_status_policy` for HTTP 4xx/5xx when no explicit status assertion is present.
 
 For a CI smoke check against a localhost fixture with fake secrets, run:
 
@@ -111,11 +111,25 @@ For a CI smoke check against a localhost fixture with fake secrets, run:
 cargo test --locked -p fastman-cli --test cli chain_exit_codes_environment_and_redacted_summaries
 ```
 
+### Conditional workflows
+
+Saved chains without graph fields keep linear execution. An omitted chain version loads as v1. To define a graph in a saved project, set the chain's `version` to `2` and set graph fields on its steps:
+
+- `depends_on: ["step-id"]` requires those enabled steps to pass. An empty array starts an independent branch. Omission follows the previous enabled step in the same phase, if any.
+- `condition: {"source_step_id":"step-id","assertion":{"kind":"status","expected":200}}` checks a successful prerequisite's response using the same typed rules as step assertions. A false condition skips the step. Dependents of failed or skipped steps also skip.
+- `finalizer: true` schedules a step in the cleanup phase. Use `depends_on: []` for cleanup that should run even when primary steps fail. A finalizer with dependencies still requires them to pass.
+
+Preflight rejects cycles, unavailable producers, and duplicate implicit capture names. Graph inputs and conditions can use transitive prerequisites. An implicit capture is visible only from a prerequisite; use explicit inputs to bind optional or linked values. Ready steps start in definition order, up to four at once. Only cookie-isolated steps without configured auth or credential headers can overlap; each starts with an empty private jar. Other steps run alone.
+
+When a step fails, `continue_on_failure: true` lets the scheduler start independent work. Otherwise it stops launching primary steps and lets active work finish. Finalizers have a separate five-second budget after success, failure, timeout, or the first interrupt. A second interrupt stops cleanup. In v1, Ctrl-C skips later steps, including `always_run` steps. Cancellation does not undo server effects.
+
+JSON steps include `completion_index` (zero-based terminal event order) and `finalizer`, while the `steps` array stays in definition order. Captured values and live response previews are never written to reports.
+
 Chain checks support status equality and ranges, header presence and equality, JSON Pointer equality, existence, type, numeric comparisons and case-sensitive string containment, plus maximum response time (ms) and body size (bytes). A truncated body cannot pass a size check. CLI JSON reports list failed checks by zero-based rule index and reason without including expected or actual values.
 
-Steps stop the chain on failure by default. Enable **Continue on failure** on a step to attempt later steps after it fails. The run still fails, and steps that need an unpublished capture fail before sending a request.
+Linear chains stop on failure by default. Enable **Continue on failure** on a step to attempt later steps after it fails. The run still fails, and steps that need an unpublished capture fail before sending a request.
 
-In the desktop chain editor, **Run to here** runs the selected step and its prerequisites in a fresh session. **Pause after step** waits at the next runnable step; **Resume** keeps that run's snapshot and cookies. **Cancel run** also works while paused. Requests that may change server data prompt for confirmation; cancellation does not undo changes already made by the server.
+In the desktop chain editor, **Run to here** runs a linear prefix or the selected graph step and its prerequisites in a fresh session. **Pause after step** waits at the next runnable step; **Resume** keeps that run's snapshot and cookies. **Cancel run** also works while paused. Requests that may change server data prompt for confirmation; cancellation does not undo changes already made by the server.
 
 The step inspector shows check results, capture names and types, and response metadata. For debugging, enable **Raw previews** under **Origins** before a run, then use **Reveal response body** on a step. Previews are limited to 4 KiB per step, may contain secrets, and are never saved.
 
@@ -157,10 +171,10 @@ Each project is a JSON file (`schema_version = 1`) in the OS local data director
 |---|---|---|
 | Workspaces and projects | Create and switch; project environments and typed `Plain` / `Secret` / `Env` variables | Default workspace only (`list`, `send --env`) |
 | Explorer | Virtualized nested folders, search, context menus, drag-and-drop | — |
-| Request editor | Method, URL with `{{var}}` and `:path` highlighting, query params, path variables, headers, auth, body (JSON validation and formatting), timeout, per-request TLS verification opt-out | — |
-| Request execution | Async, cancellable; same-origin redirects only (max 10); 100–300,000 ms timeout; 2 MiB response cap | `send` |
-| Request chains | Visual horizontal flow canvas, auto-linked JSON inputs, status/header/JSON/latency checks, cookie isolation, `always_run` cleanup steps | `chain list`, `chain validate`, `chain run` (with `--json` and exit codes) |
-| Response viewer | Status, TTFB/download/total timing, size, final URL, searchable pretty or raw body, headers, cookies, persistent panel placement | Status, TTFB/download/total timing, escaped text output |
+| Request editor | Method, URL with `{{var}}` and `:path` highlighting, query params, path variables, headers, auth, body (JSON, text, form, binary, file, multipart), timeout, per-request TLS verification opt-out | — |
+| Request execution | Async, cancellable; same-origin redirects only (max 10); 100–300,000 ms timeout; 2 MiB capture / 64 MiB observation; streaming downloads up to 512 MiB | `send` (with `--env`, `--raw`, `--output`) |
+| Request chains | Visual flow canvas, auto-linked JSON inputs, typed checks, pause/resume, opt-in raw previews, linear and v2 conditional/parallel graphs with finalizers | `chain list`, `chain validate`, `chain run` (`--timeout-ms`, `--fail-on-http-error`, `--report`, `--json`) |
+| Response viewer | Status, header/body/total timing, decoded size, final URL, bounded text/hex preview, searchable pretty or raw body, headers, cookies, **Download…**, persistent panel placement | Status, header/body/total timing, bounded escaped text/hex preview, `--output` downloads |
 | Command palette | `Ctrl+K` / `Cmd+K` fuzzy search across requests, folders, projects, workspaces, environments, and actions | — |
 | Postman collection import/export (subset) | v2.0/v2.1 import; v2.1 export | `import-collection`, `export-collection` |
 | OpenAPI 3.0/3.1 import (subset) | JSON/YAML with preview | `import-openapi` |
@@ -191,6 +205,8 @@ crates/fastman-core/    GUI-free domain model, storage, HTTP, templates, import,
 
 - [Contributing guide](CONTRIBUTING.md): workflow, checks, and engineering rules
 - [Security policy](SECURITY.md): report vulnerabilities privately, not in public issues
+- [Interoperability](INTEROPERABILITY.md): Postman and OpenAPI import/export details
+- [Responses and downloads](RESPONSES.md): capture, preview, and file download limits
 - [Changelog](CHANGELOG.md)
 
 ## License
