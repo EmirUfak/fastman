@@ -13,6 +13,7 @@ pub mod import;
 pub mod model;
 pub mod openapi;
 pub mod portable;
+pub mod protocols;
 pub mod secrets;
 pub mod security;
 pub mod storage;
@@ -31,7 +32,11 @@ pub use model::{
     ApiRequest, AssertionRule, Auth, CHAIN_SCHEMA_VERSION, CaptureRule, CaptureSource,
     ChainCondition, ChainInput, ChainInputTarget, ChainStep, Collection, Environment, Folder,
     HttpBody, JsonValueType, KeyValue, MultipartPart, MultipartValue, NumericComparison, Project,
-    RequestChain, SecretRef, UploadFile,
+    RequestChain, RequestProtocol, SecretRef, UploadFile,
+};
+pub use protocols::{
+    ProtocolError, ProtocolLimits, SseEvent, SseOptions, SseSession, SseSessionEvent,
+    SseWaitOutcome, WsEvent, WsOptions, WsSession, WsWaitOutcome, redact_secrets,
 };
 pub use secrets::{
     MemorySecretStore, OsSecretStore, ResolvedVariables, SecretChangePlan, SecretStore,

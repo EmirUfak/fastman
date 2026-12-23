@@ -157,12 +157,39 @@ impl fmt::Debug for Auth {
     }
 }
 
+/// Transport for a saved request. Streaming protocols are session-based and
+/// never run as chain steps or plain HTTP sends.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestProtocol {
+    #[default]
+    Http,
+    WebSocket,
+    ServerSentEvents,
+}
+
+impl RequestProtocol {
+    pub fn is_http(&self) -> bool {
+        matches!(self, Self::Http)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Http => "HTTP",
+            Self::WebSocket => "WebSocket",
+            Self::ServerSentEvents => "SSE",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApiRequest {
     pub id: String,
     pub name: String,
     pub method: String,
     pub url: String,
+    #[serde(default, skip_serializing_if = "RequestProtocol::is_http")]
+    pub protocol: RequestProtocol,
     #[serde(default)]
     pub params: Vec<KeyValue>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -202,6 +229,7 @@ impl ApiRequest {
             params: vec![],
             path_params: vec![],
             headers: vec![],
+            protocol: RequestProtocol::Http,
             body: HttpBody::None,
             timeout_ms: default_timeout(),
             verify_tls: default_true(),

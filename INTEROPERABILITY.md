@@ -46,6 +46,16 @@ fastman-data/
 ```
 
 Commit only `*.fastman.json` files. A teammate clones, runs `import-portable` into a fresh workspace, and supplies secret values through their own environment/keychain. File-upload bodies are metadata only (name and length from the approved upload directory); file contents are not included or read. Binary bodies are stored as JSON byte arrays: deterministic, but verbose.
+## WebSocket and SSE requests
+
+Saved requests carry a `protocol` field (`http` by default; `websocket` and `server_sent_events` for streaming). Both reuse the existing URL templating, params, headers, auth, variable resolution, and TLS policy; handshakes are GET requests with no body, and URLs with embedded credentials are rejected. Plain `send`, chain steps, Postman export, and cURL export refuse streaming requests (chain steps must remain HTTP). Fastman portable files carry the protocol field like any other definition.
+
+- **Desktop:** protocol selector in the URL bar; **Send**/**Connect** opens a session panel (bounded in-memory history, newest 100 lines rendered). WebSocket text can be sent from the panel; binary frames are received (hex preview) but not composed in the desktop UI — use the CLI `--send-hex`.
+- **CLI:** `ws` sends `--send` texts and `--send-hex` payloads after connecting, then prints JSON lines until `--wait-for` matches, the peer closes, `--max-events` is reached, or `--timeout-ms` expires. `sse` does the same for events, with optional `--event` type filtering. Sessions close cleanly on Ctrl-C.
+- **Limits:** 1 MiB per WebSocket message / SSE event and 128 queued messages by default (incoming overflow terminates the session rather than dropping events silently; outgoing sends fail immediately when the queue is full). Client certs and proxies are not supported for streaming handshakes. `wss://` with TLS verification disabled accepts any certificate, like HTTP.
+- **SSE reconnect:** off unless explicitly enabled (`sse --reconnect`, desktop toggle). Reconnects are bounded (default 3 attempts), honor the server `retry:` field clamped to 100 ms–30 s or exponential backoff, send `Last-Event-ID`, and never replay client messages (SSE has none). HTTP errors and non-`text/event-stream` responses are terminal.
+- **Privacy:** payloads are memory-only — never written to history, project files, reports, or exports — and resolved secret values are redacted from displayed/printed text. Servers can still echo anything you send.
+
 ## OpenAPI
 
 In Desktop, use **Import → OpenAPI**, paste a 3.0 or 3.1 JSON/YAML document, and choose **Preview**. **Continue Import** saves a new project. CLI preview is read-only; `--apply` saves:

@@ -94,6 +94,8 @@ cargo run -p fastman-cli -- import-collection ./my_collection.json
 cargo run -p fastman-cli -- import-openapi [--apply] ./openapi.yaml
 cargo run -p fastman-cli -- export-collection <project-uuid> [collection-uuid] > collection.json
 cargo run -p fastman-cli -- send [--raw] [--env <name-or-id>] [--output <new-file>] <project-uuid> <request-uuid>
+cargo run -p fastman-cli -- ws [--env <name-or-id>] [--send <text>]... [--send-hex <hex>]... [--wait-for <text>] [--timeout-ms <ms>] <project-uuid> <request-uuid>
+cargo run -p fastman-cli -- sse [--env <name-or-id>] [--event <type>] [--wait-for <text>] [--timeout-ms <ms>] [--reconnect] <project-uuid> <request-uuid>
 cargo run -p fastman-cli -- chain list --project <project-uuid> [--json]
 cargo run -p fastman-cli -- chain validate --project <project-uuid> --chain <chain-uuid> --origin <https://api.example.com> [--env <name-or-id>] [--json]
 cargo run -p fastman-cli -- chain run --project <project-uuid> --chain <chain-uuid> --origin <https://api.example.com> [--env <name-or-id>] [--timeout-ms <ms>] [--fail-on-http-error] [--report <new-file>] [--json]
@@ -161,6 +163,12 @@ Each reference must name a regular file directly in that directory. Paths, symli
 
 Postman collection imports support multipart text fields and warn when a file-backed body is skipped. cURL import warns about file or multipart flags it cannot represent; cURL export reports binary, file, and multipart bodies as unsupported.
 
+### Streaming requests (WebSocket and SSE)
+
+Set a request's protocol to **WebSocket** or **SSE** in the URL bar (handshakes always use GET; any saved body is rejected). URLs, params, headers, auth, variables, and the per-request TLS setting resolve exactly like HTTP. In the desktop app, **Send** connects and the response pane becomes a session panel with a bounded in-memory message list: type to send WebSocket text, or **Disconnect** to close cleanly. SSE reconnect is an explicit panel toggle (default off); when on, reconnects send `Last-Event-ID` and never replay messages. Streaming payloads are never saved to history, exports, or project files, and secret values are redacted from displayed text.
+
+From the CLI, `ws` and `sse` run one bounded session and print one JSON object per line (secret values redacted). `--send`/`--send-hex` queue outgoing WebSocket messages after connect; `--wait-for` ends the session successfully when a matching message/event arrives, otherwise the session ends on close, `--max-events`, or `--timeout-ms`. `sse --reconnect` opts into bounded reconnects with server `retry:` timing or exponential backoff. See [interoperability](INTEROPERABILITY.md#websocket-and-sse-requests) for limits.
+
 ### Where data is stored
 
 Each project is a JSON file (`schema_version = 1`) in the OS local data directory, or in `FASTMAN_HOME` if that is set. Literal `Auth` credentials are kept in memory only; template references can be saved. `Secret` variables are stored in the OS credential store (Windows Credential Manager, macOS Keychain, or Linux `secret-tool`), and `Env` variables read process environment variables at runtime. **Custom headers, query params, bodies, and plain variable values *are* saved to disk**, so don't put secrets in them. See [SECURITY.md](SECURITY.md#security-model--known-caveats).
@@ -186,6 +194,7 @@ Filter by workspace, project, request, or chain, or **Replay** (after confirmati
 | Postman collection import/export (subset) | v2.0/v2.1 import; v2.1 export | `import-collection`, `export-collection` |
 | OpenAPI 3.0/3.1 import (subset) | JSON/YAML with preview | `import-openapi` |
 | cURL import | Yes (file `@path` arguments rejected safely) | — |
+| WebSocket / SSE sessions | Protocol selector, connect/send/disconnect panel, opt-in SSE reconnect | `ws` / `sse` bounded sessions with JSON-line output |
 | Copy as cURL (redacted by default) | Yes | — |
 
 ## Current limitations
@@ -193,7 +202,7 @@ Filter by workspace, project, request, or chain, or **Replay** (after confirmati
 The following are **not implemented yet**:
 
 - **Requests:** OAuth 2.0, Digest, and AWS SigV4 auth; proxy and client-certificate configuration.
-- **Protocols:** GraphQL tooling, WebSocket, gRPC, and SSE.
+- **Protocols:** GraphQL tooling and gRPC (WebSocket and SSE sessions are supported; see Streaming requests).
 - **Automation:** scripted tests and full collection runners. Fastman supports declarative request chains with checks and captures, and will never execute JavaScript.
 - **Data:** unbounded streaming display in the response viewer (responses up to 512 MiB can be streamed to a file via **Download…** or `send --output`; see [RESPONSES.md](RESPONSES.md)).
 - **Distribution:** installers, publisher signing, and an automatic updater.

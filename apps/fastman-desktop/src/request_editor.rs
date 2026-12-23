@@ -3,7 +3,7 @@ use crate::theme::{
     brand_accent, count_pill, dot_indicator, method_badge, method_mini_label, svg_icon, tab_icon,
 };
 use anyhow::{Context as _, Result};
-use fastman_core::{ApiRequest, Auth, HttpBody, KeyValue};
+use fastman_core::{ApiRequest, Auth, HttpBody, KeyValue, RequestProtocol};
 use gpui_kit::component::{
     ActiveTheme as _, Sizable as _,
     alert::Alert,
@@ -127,6 +127,7 @@ pub(super) enum KvTableKind {
 pub(super) struct RequestDraft {
     name: String,
     method: String,
+    protocol: RequestProtocol,
     url: String,
     params: Vec<KeyValue>,
     path_params: Vec<KeyValue>,
@@ -143,6 +144,7 @@ impl RequestDraft {
             request.name = self.name;
         }
         request.method = self.method;
+        request.protocol = self.protocol;
         request.url = self.url;
         request.params = self.params;
         request.path_params = self.path_params;
@@ -219,6 +221,7 @@ impl WorkspaceView {
         req.auth = auth;
         req.timeout_ms = timeout_ms;
         req.verify_tls = self.verify_tls;
+        req.protocol = self.protocol;
         req
     }
 
@@ -234,6 +237,7 @@ impl WorkspaceView {
         Ok(RequestDraft {
             name: snap.name,
             method: snap.method,
+            protocol: snap.protocol,
             url: snap.url,
             params: snap.params,
             path_params: snap.path_params,
@@ -460,6 +464,8 @@ impl WorkspaceView {
 
         let method_view = cx.weak_entity();
         let current_method = self.method.clone();
+        let protocol_view = cx.weak_entity();
+        let current_protocol = self.protocol;
         let in_flight = self.in_flight_request_id.is_some();
         let params_count = self.params_active_count;
         let headers_count = self.headers_active_count;
@@ -516,6 +522,37 @@ impl WorkspaceView {
                                                 });
                                             }),
                                         );
+                                }
+                                menu
+                            }),
+                    )
+                    .child(
+                        Button::new("protocol")
+                            .ghost()
+                            .small()
+                            .dropdown_caret(true)
+                            .label(current_protocol.label())
+                            .dropdown_menu(move |mut menu, _, _| {
+                                for protocol in [
+                                    RequestProtocol::Http,
+                                    RequestProtocol::WebSocket,
+                                    RequestProtocol::ServerSentEvents,
+                                ] {
+                                    let view = protocol_view.clone();
+                                    let checked = current_protocol == protocol;
+                                    menu = menu.item(
+                                        PopupMenuItem::new(protocol.label())
+                                            .checked(checked)
+                                            .on_click(move |_, _, cx| {
+                                                let _ = view.update(cx, |view, cx| {
+                                                    view.protocol = protocol;
+                                                    if !protocol.is_http() {
+                                                        view.method = "GET".into();
+                                                    }
+                                                    view.mark_dirty(cx);
+                                                });
+                                            }),
+                                    );
                                 }
                                 menu
                             }),

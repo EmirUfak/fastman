@@ -327,6 +327,9 @@ pub fn to_curl_export_with_secrets(
     secret_names: &HashSet<String>,
     redact_secrets: bool,
 ) -> Result<CurlExport> {
+    if !request.protocol.is_http() {
+        bail!("cURL export is not available for streaming requests");
+    }
     let method = request.method.trim().to_uppercase();
     if !is_valid_http_method(&method) {
         bail!("Invalid HTTP method: {}", request.method);

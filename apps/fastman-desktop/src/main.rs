@@ -9,6 +9,7 @@ mod persistence;
 mod request_editor;
 mod response_body_view;
 mod response_view;
+mod streaming;
 mod theme;
 mod variables_sheet;
 mod workspace;

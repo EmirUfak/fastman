@@ -154,6 +154,14 @@ fn export_request(
     warnings: &mut Vec<String>,
     secrets: &mut BTreeSet<String>,
 ) -> Option<Value> {
+    if !request.protocol.is_http() {
+        warnings.push(format!(
+            "{} request {} omitted; Postman collections cannot represent streaming sessions",
+            request.protocol.label(),
+            request.name
+        ));
+        return None;
+    }
     if validate_template_or_http_url(&request.url).is_err() {
         warnings.push(format!(
             "Unsupported or invalid URL for {}; request omitted",

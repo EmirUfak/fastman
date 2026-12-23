@@ -652,6 +652,9 @@ impl WorkspaceView {
     }
 
     pub(super) fn render_response_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.stream_session.is_some() || !self.protocol.is_http() {
+            return self.render_stream_panel(cx);
+        }
         let bg = cx.theme().background;
         let tab_bar_bg = cx.theme().tab_bar;
         let border = cx.theme().border;

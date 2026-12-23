@@ -52,6 +52,7 @@ pub enum HttpError {
     DownloadStatus(u16),
     DownloadLimit,
     DownloadTimeout,
+    Protocol(&'static str),
     Transport(reqwest::Error),
 }
 
@@ -86,6 +87,7 @@ impl fmt::Display for HttpError {
             ),
             Self::DownloadLimit => f.write_str("Download exceeds the 512 MiB decoded body limit"),
             Self::DownloadTimeout => f.write_str("Download timed out"),
+            Self::Protocol(reason) => write!(f, "Streaming protocol required: {reason}"),
             Self::Transport(err) => write!(f, "HTTP request failed: {err}"),
         }
     }
@@ -184,13 +186,13 @@ impl HttpResponse {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RedirectDecision {
+pub(crate) enum RedirectDecision {
     Follow,
     Stop,
     TooMany,
 }
 
-fn same_origin(a: &Url, b: &Url) -> bool {
+pub(crate) fn same_origin(a: &Url, b: &Url) -> bool {
     a.scheme() == b.scheme()
         && a.host_str().is_some()
         && a.host_str() == b.host_str()
@@ -200,7 +202,7 @@ fn same_origin(a: &Url, b: &Url) -> bool {
 /// Only follow bounded, same-origin redirects without scheme downgrades or embedded userinfo.
 /// Cross-origin and HTTPS-to-HTTP redirects stop before opening a new connection so custom
 /// headers (e.g. `X-API-Key`), query secrets, and bodies never leak to third parties.
-fn evaluate_redirect(initial: &Url, next: &Url, hops_so_far: usize) -> RedirectDecision {
+pub(crate) fn evaluate_redirect(initial: &Url, next: &Url, hops_so_far: usize) -> RedirectDecision {
     if hops_so_far > MAX_REDIRECT_HOPS {
         return RedirectDecision::TooMany;
     }
@@ -313,7 +315,7 @@ impl Drop for DownloadTemp {
     }
 }
 
-fn encode_base64(input: &[u8]) -> String {
+pub(crate) fn encode_base64(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
@@ -535,7 +537,7 @@ impl HttpEngine {
         let temp_guard = DownloadTemp(Some(temp_path));
         let mut output = tokio::fs::File::from_std(file);
         let secrets = resolved.secret_values();
-        let metadata = tokio::time::timeout(request_timeout(request), async {
+        let metadata = tokio::time::timeout(request_timeout_for(request), async {
             let response = self
                 .send_inner(
                     request,
@@ -606,6 +608,11 @@ impl HttpEngine {
         redact_content: bool,
         mut output: Option<&mut tokio::fs::File>,
     ) -> Result<HttpResponse, HttpError> {
+        if !request.protocol.is_http() {
+            return Err(HttpError::Protocol(
+                "use the ws/sse session commands for WebSocket and SSE requests",
+            ));
+        }
         if !is_valid_http_method(&request.method) {
             return Err(HttpError::Method(request.method.clone()));
         }
@@ -751,7 +758,7 @@ impl HttpEngine {
         }
         let upload_root = uploading.then(|| approved_root(&url)).transpose()?;
         let upload_client;
-        let timeout = request_timeout(request);
+        let timeout = request_timeout_for(request);
         let client = if uploading {
             upload_client = Self::build_client(request.verify_tls, self.session.as_deref(), true)?;
             &upload_client
@@ -989,7 +996,7 @@ impl HttpEngine {
     }
 }
 
-fn request_timeout(request: &ApiRequest) -> Duration {
+pub(crate) fn request_timeout_for(request: &ApiRequest) -> Duration {
     Duration::from_millis(request.timeout_ms.clamp(100, 300_000))
 }
 
@@ -1055,7 +1062,7 @@ fn expand_pairs<'a>(
         .collect()
 }
 
-fn interpolate_resolved<'a>(
+pub(crate) fn interpolate_resolved<'a>(
     input: &'a str,
     variables: &'a BTreeMap<String, String>,
     unresolved_secrets: &'a BTreeMap<String, String>,

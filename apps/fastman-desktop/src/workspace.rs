@@ -15,8 +15,8 @@ use crate::{
 };
 use anyhow::{Context as _, Result};
 use fastman_core::{
-    ApiRequest, Auth, Folder, HttpBody, HttpEngine, HttpError, Project, ProjectStore, Workspace,
-    curl,
+    ApiRequest, Auth, Folder, HttpBody, HttpEngine, HttpError, Project, ProjectStore,
+    RequestProtocol, Workspace, curl,
     secrets::{MemorySecretStore, OsSecretStore, ResolvedVariables, SecretStore},
     security::{
         SensitiveFieldFinding, collect_sensitive_request_findings, sanitize_request_credentials,
@@ -138,6 +138,11 @@ pub struct WorkspaceView {
     save_errors: HashMap<String, String>,
     transition_generation: u64,
     pub(super) method: String,
+    pub(super) protocol: RequestProtocol,
+    pub(super) stream_session: Option<crate::streaming::StreamPanelState>,
+    pub(super) stream_input: Entity<InputState>,
+    pub(super) stream_reconnect: bool,
+    pub(super) stream_generation: u64,
     pub(super) body_kind: BodyKind,
     pub(super) auth_kind: AuthKind,
     pub(super) verify_tls: bool,
@@ -155,7 +160,7 @@ pub struct WorkspaceView {
     pub(super) auth_token: Entity<InputState>,
     pub(super) api_key_name: Entity<InputState>,
     pub(super) api_key_value: Entity<InputState>,
-    runtime: Option<Runtime>,
+    pub(super) runtime: Option<Runtime>,
     engine: Option<HttpEngine>,
     run_generation: u64,
     pub(super) in_flight_request_id: Option<String>,
@@ -342,6 +347,8 @@ impl WorkspaceView {
                 .masked(true)
         });
 
+        let stream_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Outgoing WebSocket text message"));
         let mut subscriptions = Vec::new();
         subscriptions.push(cx.subscribe_in(
             &project_selector,
@@ -432,6 +439,13 @@ impl WorkspaceView {
             }));
         }
 
+        subscriptions.push(
+            cx.subscribe_in(&stream_input, window, |view, _, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    view.send_stream_message(window, cx);
+                }
+            }),
+        );
         Self {
             window_handle: window.window_handle(),
             focus_handle: cx.focus_handle(),
@@ -461,6 +475,11 @@ impl WorkspaceView {
             save_errors: HashMap::new(),
             transition_generation: 0,
             method: "GET".into(),
+            protocol: RequestProtocol::Http,
+            stream_session: None,
+            stream_input,
+            stream_reconnect: false,
+            stream_generation: 0,
             body_kind: BodyKind::None,
             auth_kind: AuthKind::None,
             verify_tls: true,
@@ -1004,7 +1023,8 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.method = request.method;
+        self.method = request.method.clone();
+        self.protocol = request.protocol;
         let current_name = self.request_name.read(cx).value().to_string();
         let keep_name = preserve_existing_name
             && !current_name.trim().is_empty()
@@ -1104,6 +1124,7 @@ impl WorkspaceView {
     }
 
     fn load_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.stop_stream_session();
         self.active_curl_confirm = None;
         self.editing_request_name = false;
         self.suppress_dirty = true;
@@ -1112,6 +1133,7 @@ impl WorkspaceView {
             self.populate_editor_from_request(request, false, window, cx);
         } else {
             self.method = "GET".into();
+            self.protocol = RequestProtocol::Http;
             self.auth_kind = AuthKind::None;
             self.body_kind = BodyKind::None;
             self.verify_tls = true;
@@ -2831,7 +2853,7 @@ impl WorkspaceView {
         });
     }
 
-    fn ensure_http_runtime(&mut self) -> Result<()> {
+    pub(super) fn ensure_http_runtime(&mut self) -> Result<()> {
         if self.runtime.is_none() {
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
@@ -2851,6 +2873,18 @@ impl WorkspaceView {
         let Some(request) = self.current_request().cloned() else {
             return;
         };
+        if !request.protocol.is_http() {
+            if destination.is_some() {
+                self.set_status(
+                    "Response download is not available for streaming requests",
+                    true,
+                    cx,
+                );
+            } else {
+                self.start_stream_session(request, cx);
+            }
+            return;
+        }
         let request_id = request.id.clone();
         let resolved = self.resolved_variables.clone();
         self.cancel(cx);

@@ -755,13 +755,19 @@ pub(crate) fn validate_project(project: &Project) -> Result<()> {
         for step in &chain.steps {
             register_id(&mut step_ids, &step.id, "chain step")
                 .with_context(|| format!("Validate chain '{}'", chain.id))?;
-            if project.find_request(&step.request_id).is_none() {
-                bail!(
+            match project.find_request(&step.request_id) {
+                None => bail!(
                     "Chain '{}' step '{}' references missing request '{}'",
                     chain.id,
                     step.id,
                     step.request_id
-                );
+                ),
+                Some(request) if !request.protocol.is_http() => bail!(
+                    "Chain '{}' step '{}' references a streaming request; chain steps must be HTTP requests",
+                    chain.id,
+                    step.id
+                ),
+                Some(_) => {}
             }
         }
         validate_chain_inputs(chain)
@@ -824,6 +830,12 @@ fn validate_requests<'a>(
             bail!(
                 "Invalid HTTP method '{}' in request '{}'",
                 req.method,
+                req.name
+            );
+        }
+        if !req.protocol.is_http() && !req.method.eq_ignore_ascii_case("GET") {
+            bail!(
+                "Streaming request '{}' must use the GET handshake method",
                 req.name
             );
         }
