@@ -1,0 +1,250 @@
+{
+  "format": "fastman-portable-collection",
+  "schema_version": 1,
+  "project": {
+    "schema_version": 1,
+    "id": "3875dc8a-87a4-5cbd-bfac-6af82fb0ded5",
+    "name": "Workflow demo (fake data)",
+    "variables": {},
+    "secret_variables": {},
+    "environments": [],
+    "active_environment": null,
+    "collections": [
+      {
+        "id": "8f010d4e-f01b-56c3-8187-936fd7c7dcfd",
+        "name": "Demo",
+        "folders": [],
+        "requests": [
+          {
+            "id": "1ca969f9-7e4d-53f8-9c9e-4ea9f1ce447d",
+            "name": "Login (sets cookie + token)",
+            "method": "POST",
+            "url": "http://127.0.0.1:4010/auth/login",
+            "params": [],
+            "headers": [
+              {
+                "enabled": true,
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "timeout_ms": 30000,
+            "verify_tls": true,
+            "body": {
+              "kind": "json",
+              "value": "{}"
+            }
+          },
+          {
+            "id": "ae99b76f-6c8c-5472-b908-6013a156a377",
+            "name": "Who am I (cookie or bearer)",
+            "method": "GET",
+            "url": "http://127.0.0.1:4010/auth/me",
+            "params": [],
+            "headers": [],
+            "timeout_ms": 30000,
+            "verify_tls": true
+          },
+          {
+            "id": "8fef7d25-3132-509d-90f2-6e6db50f54da",
+            "name": "Create item",
+            "method": "POST",
+            "url": "http://127.0.0.1:4010/items",
+            "params": [],
+            "headers": [
+              {
+                "enabled": true,
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "timeout_ms": 30000,
+            "verify_tls": true,
+            "body": {
+              "kind": "json",
+              "value": "{\"name\":\"demo-item\"}"
+            }
+          },
+          {
+            "id": "d76ec3de-961e-519c-b21f-a3638cd5e127",
+            "name": "Read item",
+            "method": "GET",
+            "url": "http://127.0.0.1:4010/items/{{item_id}}",
+            "params": [],
+            "headers": [],
+            "timeout_ms": 30000,
+            "verify_tls": true
+          },
+          {
+            "id": "c5458dd2-ff65-5bb5-814f-0a0d901d8983",
+            "name": "Delete item (cleanup)",
+            "method": "DELETE",
+            "url": "http://127.0.0.1:4010/items/{{item_id}}",
+            "params": [],
+            "headers": [],
+            "timeout_ms": 30000,
+            "verify_tls": true
+          }
+        ]
+      }
+    ],
+    "chains": [
+      {
+        "id": "demo-workflow",
+        "name": "Login to cleanup (demo)",
+        "version": 1,
+        "steps": [
+          {
+            "id": "login",
+            "request_id": "1ca969f9-7e4d-53f8-9c9e-4ea9f1ce447d",
+            "enabled": true,
+            "assertions": [
+              {
+                "kind": "status",
+                "expected": 200
+              },
+              {
+                "kind": "json_field_exists",
+                "pointer": "/auth/access_token"
+              }
+            ],
+            "captures": [
+              {
+                "name": "token",
+                "source": {
+                  "kind": "json_field",
+                  "pointer": "/auth/access_token"
+                },
+                "required": true,
+                "sensitive": true
+              }
+            ],
+            "inputs": []
+          },
+          {
+            "id": "me",
+            "request_id": "ae99b76f-6c8c-5472-b908-6013a156a377",
+            "enabled": true,
+            "assertions": [
+              {
+                "kind": "status",
+                "expected": 200
+              },
+              {
+                "kind": "json_field",
+                "pointer": "/has_bearer",
+                "expected": true
+              }
+            ],
+            "captures": [],
+            "inputs": [
+              {
+                "source_step_id": "login",
+                "capture_name": "token",
+                "target": {
+                  "kind": "bearer_token"
+                }
+              }
+            ]
+          },
+          {
+            "id": "create",
+            "request_id": "8fef7d25-3132-509d-90f2-6e6db50f54da",
+            "enabled": true,
+            "assertions": [
+              {
+                "kind": "status",
+                "expected": 201
+              }
+            ],
+            "captures": [
+              {
+                "name": "item_id",
+                "source": {
+                  "kind": "json_field",
+                  "pointer": "/id"
+                },
+                "required": true,
+                "sensitive": false
+              }
+            ],
+            "inputs": [
+              {
+                "source_step_id": "login",
+                "capture_name": "token",
+                "target": {
+                  "kind": "bearer_token"
+                }
+              }
+            ]
+          },
+          {
+            "id": "read",
+            "request_id": "d76ec3de-961e-519c-b21f-a3638cd5e127",
+            "enabled": true,
+            "assertions": [
+              {
+                "kind": "status",
+                "expected": 200
+              },
+              {
+                "kind": "json_field",
+                "pointer": "/name",
+                "expected": "demo-item"
+              }
+            ],
+            "captures": [],
+            "inputs": [
+              {
+                "source_step_id": "login",
+                "capture_name": "token",
+                "target": {
+                  "kind": "bearer_token"
+                }
+              },
+              {
+                "source_step_id": "create",
+                "capture_name": "item_id",
+                "target": {
+                  "kind": "variable",
+                  "name": "item_id"
+                }
+              }
+            ]
+          },
+          {
+            "id": "cleanup",
+            "request_id": "c5458dd2-ff65-5bb5-814f-0a0d901d8983",
+            "enabled": true,
+            "assertions": [
+              {
+                "kind": "status_range",
+                "min": 200,
+                "max": 299
+              }
+            ],
+            "captures": [],
+            "inputs": [
+              {
+                "source_step_id": "login",
+                "capture_name": "token",
+                "target": {
+                  "kind": "bearer_token"
+                }
+              },
+              {
+                "source_step_id": "create",
+                "capture_name": "item_id",
+                "target": {
+                  "kind": "variable",
+                  "name": "item_id"
+                }
+              }
+            ],
+            "always_run": true
+          }
+        ]
+      }
+    ]
+  }
+}
