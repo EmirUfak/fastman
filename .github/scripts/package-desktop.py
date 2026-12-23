@@ -12,6 +12,52 @@ import tempfile
 import zipfile
 
 
+# Reviewed exceptions for incomplete crate archives. See ../licenses/README.md.
+LICENSE_FALLBACKS = {
+    "accesskit-0.24.1": "Apache-2.0",
+    "accesskit_atspi_common-0.19.1": "Apache-2.0",
+    "accesskit_consumer-0.38.0": "Apache-2.0",
+    "accesskit_unix-0.22.1": "Apache-2.0",
+    "accesskit_windows-0.34.0": "Apache-2.0",
+    "alloc-stdlib-0.3.0": "alloc-stdlib",
+    "anes-0.1.6": "Apache-2.0",
+    "gpui-kit-0.11.0": "Apache-2.0",
+    "harfrust-0.5.2": "harfrust",
+    "lyon_geom-1.0.20": "Apache-2.0",
+    "lyon_path-1.0.19": "Apache-2.0",
+    "mac-0.1.1": "Apache-2.0",
+    "pathfinder_geometry-0.5.1": "Apache-2.0",
+    "pathfinder_simd-0.5.6": "Apache-2.0",
+    "perf-event-open-sys2-5.0.6": "Apache-2.0",
+    "perf-event2-0.7.4": "Apache-2.0",
+    "plotters-0.3.7": "plotters",
+    "plotters-backend-0.3.7": "plotters",
+    "plotters-svg-0.3.7": "plotters",
+    "profiling-1.0.18": "Apache-2.0",
+    "profiling-procmacros-1.0.18": "Apache-2.0",
+    "rust-i18n-macro-4.2.4": "rust-i18n",
+    "rust-i18n-support-4.2.4": "rust-i18n",
+    "seahash-4.1.0": "seahash",
+    "simd_helpers-0.1.0": "simd_helpers",
+    "spirv-0.4.0+sdk-1.4.341.0": "Apache-2.0",
+    "svg_fmt-0.4.5": "Apache-2.0",
+    "taffy-0.15.1": "taffy",
+    "xim-ctext-0.3.0": "xim",
+    "xim-parser-0.2.2": "xim",
+    "zune-core-0.4.12": "Apache-2.0",
+    "zune-inflate-0.2.54": "Apache-2.0",
+    "zune-jpeg-0.4.21": "Apache-2.0",
+}
+
+
+def has_license_text(path, explicit=False):
+    # Exclude short SPDX labels and archived symlinks such as Plotters' "../LICENSE".
+    valid_name = explicit or path.name.upper().startswith(
+        ("LICENSE", "LICENCE", "COPYING", "UNLICENSE")
+    )
+    return valid_name and len(path.read_bytes().strip()) > 200
+
+
 def digest(path):
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
@@ -49,26 +95,41 @@ def write_notices(metadata, desktop, directory):
             source = f'https://static.crates.io/crates/{package["name"]}/{name}.crate'
         lines.append(f"{name}: {license_name} — source: {source}")
         root = Path(package["manifest_path"]).parent.resolve()
-        files = {
-            path.resolve() for path in root.iterdir()
-            if path.is_file() and path.name.upper().startswith(
+        files = set()
+        for path in root.iterdir():
+            if not path.name.upper().startswith(
                 ("LICENSE", "LICENCE", "COPYING", "NOTICE", "COPYRIGHT", "UNLICENSE")
-            )
-        }
+            ):
+                continue
+            candidate = path.resolve()
+            if candidate.is_file() and candidate.is_relative_to(root):
+                files.add(candidate)
+        explicit_license = None
         if package["license_file"]:
             candidate = (root / package["license_file"]).resolve()
             if candidate.is_file() and candidate.is_relative_to(root):
                 files.add(candidate)
-        if files:
-            dest = directory / "licenses" / name
-            for file in sorted(files):
-                target_path = dest / file.relative_to(root)
-                target_path.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(file, target_path)
+                explicit_license = candidate
+        dest = directory / "licenses" / name
+        dest.mkdir(parents=True, exist_ok=True)
+        for file in sorted(files):
+            target_path = dest / file.relative_to(root)
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(file, target_path)
+        if not any(
+            has_license_text(file, explicit=(file == explicit_license)) for file in files
+        ):
+            fallback = LICENSE_FALLBACKS.get(name)
+            if not fallback:
+                raise ValueError(f"Missing license text for {name}; review .github/licenses/README.md")
+            source_file = Path(__file__).parents[1] / "licenses" / f"{fallback}.txt"
+            shutil.copyfile(source_file, dest / "LICENSE")
+            if not has_license_text(dest / "LICENSE"):
+                raise ValueError(f"Incomplete license fallback for {name}")
     (directory / "THIRD-PARTY-NOTICES.txt").write_text(
         "\n".join(lines[:3] + sorted(lines[3:])) + "\n", encoding="utf-8"
     )
-    shutil.copyfile("LICENSE", directory / "LICENSE")
+    shutil.copyfile(Path(__file__).parents[2] / "LICENSE", directory / "LICENSE")
 
 
 def normalize_tarinfo(info):
@@ -92,7 +153,7 @@ def main(platform, target, dist):
     )
     release = Path(metadata["target_directory"]) / "release"
     name = f'fastman-desktop-v{desktop["version"]}-{platform}'
-    dist.mkdir()
+    dist.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as temp:
         payload = Path(temp) / f"{name}-unsigned"
         payload.mkdir()

@@ -80,7 +80,7 @@ The automated project-switch test checks saving and conflict handling without op
 1. Bump `version` in the root `Cargo.toml` and run `cargo check --workspace` to update `Cargo.lock`.
 2. In `CHANGELOG.md`, move the `[Unreleased]` entries into a new dated version section and update the comparison links at the bottom.
 3. Check that the README's Download, Platform support, Features, and Current limitations sections match what the release actually ships.
-4. Review third-party license notices for the binary distribution, for example with `cargo about` or `cargo deny check licenses`.
+4. Review third-party license notices for the binary distribution, for example with `cargo about` or `cargo deny check licenses`. Packaging checks for missing texts on both platforms. Review [license sources](.github/licenses/README.md) when updating dependencies.
 5. Tag `vX.Y.Z` on `main` and push the tag. The [release workflow](.github/workflows/release.yml) checks that the tag matches `fastman-desktop` in `Cargo.toml`, builds and verifies both native platforms, and publishes `fastman-desktop-<tag>-windows-x86_64.exe`, `fastman-desktop-<tag>-windows-x86_64-licenses.zip`, `fastman-desktop-<tag>-linux-x86_64-unsigned.tar.gz`, and their `.sha256` sidecars.
 6. Edit the generated release notes so they match the changelog and README, including which features are desktop-only and which are in the CLI.
 
