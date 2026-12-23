@@ -705,7 +705,10 @@ pub(crate) fn validate_project(project: &Project) -> Result<()> {
             project.schema_version
         );
     }
-    Uuid::parse_str(&project.id).context("Invalid project ID")?;
+    let parsed_id = Uuid::parse_str(&project.id).context("Invalid project ID")?;
+    if project.id != parsed_id.to_string() {
+        bail!("Project ID must be a canonical lowercase UUID");
+    }
     if project.name.trim().is_empty() {
         bail!("Project name is empty");
     }

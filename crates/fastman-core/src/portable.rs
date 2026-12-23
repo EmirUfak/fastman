@@ -20,7 +20,7 @@ use crate::security::{
     walk_sensitive_json_values,
 };
 use crate::storage::validate_project;
-use crate::upload::valid_file_name;
+use crate::upload::{valid_file_name, valid_part_label};
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use serde_json::Value;
@@ -134,8 +134,10 @@ pub fn import(input: &str) -> Result<Project> {
     let project_value = object
         .remove("project")
         .context("Portable collection is missing its project")?;
-    let project: Project =
+    let mut project: Project =
         serde_json::from_value(project_value).context("Invalid portable project definition")?;
+    project.active_environment = None;
+    each_request_mut(&mut project, &mut strip_upload_metadata);
     validate_project(&project)?;
 
     let mut names = BTreeSet::new();
@@ -165,20 +167,15 @@ fn validate_requests(project: &Project) -> Result<()> {
         if error.is_some() {
             return;
         }
-        if !credential_literals(request).is_empty() {
+        if request_has_literal_credentials(request) {
             error = Some(anyhow::anyhow!(
                 "Portable collection contains literal credential fields in request '{}'",
                 request.name
             ));
             return;
         }
-        let mut files = Vec::new();
-        collect_upload_names(&request.body, &mut files);
-        if let Some(name) = files.into_iter().find(|name| !valid_file_name(name)) {
-            error = Some(anyhow::anyhow!(
-                "Upload file name '{name}' in request '{}' must be a single filename",
-                request.name
-            ));
+        if let Err(err) = validate_upload_metadata(&request.body, &request.name) {
+            error = Some(err);
         }
     });
     match error {
@@ -187,18 +184,39 @@ fn validate_requests(project: &Project) -> Result<()> {
     }
 }
 
-fn collect_upload_names(body: &HttpBody, names: &mut Vec<String>) {
+fn validate_upload_metadata(body: &HttpBody, request_name: &str) -> Result<()> {
     match body {
-        HttpBody::File(file) => names.push(file.name.clone()),
+        HttpBody::File(file) => {
+            if !valid_file_name(&file.name) {
+                bail!(
+                    "Upload file name '{}' in request '{request_name}' must be a single filename",
+                    file.name
+                );
+            }
+        }
         HttpBody::Multipart(parts) => {
             for part in parts {
-                if let MultipartValue::File { file, .. } = &part.value {
-                    names.push(file.name.clone());
+                if !valid_part_label(&part.name) {
+                    bail!("Invalid multipart field name in request '{request_name}'");
+                }
+                if let MultipartValue::File { file, filename, .. } = &part.value {
+                    if !valid_file_name(&file.name) {
+                        bail!(
+                            "Upload file name '{}' in request '{request_name}' must be a single filename",
+                            file.name
+                        );
+                    }
+                    if let Some(name) = filename
+                        && !valid_part_label(name)
+                    {
+                        bail!("Invalid multipart filename in request '{request_name}'");
+                    }
                 }
             }
         }
         _ => {}
     }
+    Ok(())
 }
 
 /// Write contents to a new file atomically. Refuses to replace an existing
@@ -236,7 +254,7 @@ fn sanitize_request_for_export(request: &mut ApiRequest) -> (bool, Vec<String>) 
     redacted |= summary.stripped_fields + summary.moved_to_session_auth > 0;
     request.path_params.retain(|row| {
         let keep = !is_sensitive_param_name(&row.key)
-            || row.value.is_empty()
+            || row.value.trim().is_empty()
             || is_pure_template_secret_value(&row.value);
         redacted |= !keep;
         keep
@@ -286,43 +304,58 @@ fn strip_upload_metadata(request: &mut ApiRequest) {
     }
 }
 
-/// Literal (non-template) credential values carried by a request.
+fn is_literal_credential(value: &str) -> bool {
+    !value.trim().is_empty() && !is_pure_template_secret_value(value)
+}
+
+fn custom_api_key_header(auth: &Auth, key: &str) -> bool {
+    matches!(auth, Auth::ApiKeyHeader { name, .. } if key.eq_ignore_ascii_case(name))
+}
+
+fn custom_api_key_query(auth: &Auth, key: &str) -> bool {
+    matches!(auth, Auth::ApiKeyQuery { name, .. } if key == name)
+}
+
+/// Literal (non-template) secret strings carried by a request, used for
+/// scrubbing matching plaintext variables on export. Excludes Basic auth
+/// usernames so common logins like "admin" do not scrub unrelated URLs.
 fn credential_literals(request: &ApiRequest) -> BTreeSet<String> {
     let mut literals = BTreeSet::new();
     let mut push = |value: &str| {
-        if !value.is_empty() && !is_pure_template_secret_value(value) {
+        if is_literal_credential(value) {
             literals.insert(value.to_owned());
         }
     };
     match &request.auth {
         Auth::None => {}
-        Auth::Basic { username, password } => {
-            push(username);
-            push(password);
-        }
+        Auth::Basic { password, .. } => push(password),
         Auth::Bearer { token } => push(token),
         Auth::ApiKeyHeader { value, .. } | Auth::ApiKeyQuery { value, .. } => push(value),
     }
     for header in &request.headers {
-        if is_sensitive_header_name(&header.key) {
+        if is_sensitive_header_name(&header.key)
+            || custom_api_key_header(&request.auth, &header.key)
+        {
             push(&header.value);
         }
     }
     for row in request.params.iter().chain(&request.path_params) {
-        if is_sensitive_param_name(&row.key) {
+        if is_sensitive_param_name(&row.key) || custom_api_key_query(&request.auth, &row.key) {
             push(&row.value);
         }
     }
-    if let Some((_, user, password)) = strip_url_userinfo(&request.url) {
-        push(&user);
+    if let Some((_, _, password)) = strip_url_userinfo(&request.url) {
         push(&password);
     }
     if let Some((_, query, _)) = split_url_parts(&request.url) {
         for part in query.split('&') {
-            if let Some((key, value)) = part.split_once('=')
-                && is_sensitive_param_name(&percent_decode(key))
-            {
-                push(&percent_decode(value));
+            if let Some((key, value)) = part.split_once('=') {
+                let decoded_key = percent_decode(key);
+                if is_sensitive_param_name(&decoded_key)
+                    || custom_api_key_query(&request.auth, &decoded_key)
+                {
+                    push(&percent_decode(value));
+                }
             }
         }
     }
@@ -346,7 +379,9 @@ fn credential_literals(request: &ApiRequest) -> BTreeSet<String> {
         HttpBody::Json(raw) | HttpBody::Text(raw) => {
             if let Ok(mut parsed) = serde_json::from_str::<Value>(raw) {
                 walk_sensitive_json_values(&mut parsed, None, 0, &mut |_, value| {
-                    if let Some(text) = value.as_str() {
+                    if let Some(text) = value.as_str()
+                        && is_literal_credential(text)
+                    {
                         literals.insert(text.to_owned());
                     }
                 });
@@ -355,6 +390,39 @@ fn credential_literals(request: &ApiRequest) -> BTreeSet<String> {
         _ => {}
     }
     literals
+}
+
+/// Returns true if a request contains any literal (non-template) credential
+/// field, including Basic auth usernames, custom API key copies, URL userinfo,
+/// or non-string JSON credential literals (numbers/booleans).
+fn request_has_literal_credentials(request: &ApiRequest) -> bool {
+    if !credential_literals(request).is_empty() {
+        return true;
+    }
+    if let Auth::Basic { username, .. } = &request.auth
+        && is_literal_credential(username)
+    {
+        return true;
+    }
+    if let Some((_, user, _)) = strip_url_userinfo(&request.url)
+        && is_literal_credential(&user)
+    {
+        return true;
+    }
+    if let HttpBody::Json(raw) | HttpBody::Text(raw) = &request.body
+        && let Ok(mut parsed) = serde_json::from_str::<Value>(raw)
+    {
+        let mut found = false;
+        walk_sensitive_json_values(&mut parsed, None, 0, &mut |_, value| match value {
+            Value::String(text) if is_literal_credential(text) => found = true,
+            Value::Number(_) | Value::Bool(_) => found = true,
+            _ => {}
+        });
+        if found {
+            return true;
+        }
+    }
+    false
 }
 
 fn value_matches_literal(value: &str, literals: &BTreeSet<String>) -> bool {
@@ -645,6 +713,54 @@ mod tests {
         let mut plaintext = exported_value();
         plaintext["project"]["variables"]["api_key"] = serde_json::json!(SENTINEL);
         assert!(import_value(&plaintext).is_err());
+
+        // Non-string JSON credential literal is rejected.
+        let mut numeric_pw = exported_value();
+        numeric_pw["project"]["collections"][0]["requests"][0]["body"] =
+            serde_json::json!({"kind": "json", "value": "{\"password\": 12345}"});
+        assert!(import_value(&numeric_pw).is_err());
+
+        // Custom API key header duplicate literal is rejected.
+        let mut custom_key = exported_value();
+        custom_key["project"]["collections"][0]["requests"][0]["auth"] =
+            serde_json::json!({"kind": "api_key_header", "name": "X-Custom-Key", "value": "{{k}}"});
+        custom_key["project"]["collections"][0]["requests"][0]["headers"] =
+            serde_json::json!([{"key": "X-Custom-Key", "value": "literal-key", "enabled": true}]);
+        assert!(import_value(&custom_key).is_err());
+
+        // Uppercase project UUID is rejected so store.load() never disagrees with directory casing.
+        let mut upper_id = exported_value();
+        let id = upper_id["project"]["id"].as_str().unwrap().to_uppercase();
+        upper_id["project"]["id"] = serde_json::json!(id);
+        assert!(import_value(&upper_id).is_err());
+
+        // Cross-scope secret override is rejected.
+        let mut cross_scope = exported_value();
+        cross_scope["project"]["secret_variables"]["custom_ref"] =
+            serde_json::json!({"kind": "env", "var": "CUSTOM_REF"});
+        cross_scope["project"]["environments"][0]["variables"]["custom_ref"] =
+            serde_json::json!("plaintext-leak");
+        assert!(import_value(&cross_scope).is_err());
+    }
+
+    #[test]
+    fn export_whitespace_sensitive_fields_roundtrip_and_basic_user_keeps_urls() {
+        let mut project = sample_project();
+        project
+            .variables
+            .insert("base_url".into(), "https://admin.example.com".into());
+        let req = &mut project.collections[0].requests[0];
+        req.auth = Auth::Basic {
+            username: "admin".into(),
+            password: "real-secret-password".into(),
+        };
+        req.headers.push(KeyValue::new("Authorization", "   "));
+        let exported = export(&project).unwrap();
+        let imported = import(&exported.json).unwrap();
+        assert_eq!(
+            imported.variables.get("base_url").map(String::as_str),
+            Some("https://admin.example.com")
+        );
     }
 
     #[test]

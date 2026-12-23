@@ -166,6 +166,10 @@ pub(crate) fn variable_is_sensitive(name: &str, value: &str) -> bool {
 }
 
 pub(crate) fn find_sensitive_variables(project: &Project, names: &mut BTreeSet<String>) {
+    names.extend(project.secret_variables.keys().cloned());
+    for env in &project.environments {
+        names.extend(env.secret_variables.keys().cloned());
+    }
     for collection in &project.collections {
         collect_folder_credential_names(&collection.folders, &collection.requests, names);
     }
