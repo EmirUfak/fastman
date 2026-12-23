@@ -227,3 +227,75 @@ async fn cli_ws_echo_redacts_echoed_secret_and_sse_streams() {
     ws_server.abort();
     sse_server.abort();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cli_ws_invalid_send_hex_fails_before_connect_and_sse_event_filters() {
+    let sse_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sse_addr = sse_listener.local_addr().unwrap();
+    let sse_server = tokio::spawn(async move {
+        let (mut stream, _) = sse_listener.accept().await.unwrap();
+        let mut head = Vec::new();
+        let mut byte = [0_u8; 1];
+        while !head.ends_with(b"\r\n\r\n") && stream.read_exact(&mut byte).await.is_ok() {
+            head.push(byte[0]);
+        }
+        let body = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\nevent: noise\nid: {SENTINEL}\ndata: skip-me\n\nevent: alert\nid: {SENTINEL}\ndata: keep-me\n\n"
+        );
+        stream.write_all(body.as_bytes()).await.unwrap();
+    });
+
+    let home = tempfile::tempdir().unwrap();
+    let store = ProjectStore::at(home.path());
+    let mut project = store.create("CLI Filters").unwrap();
+    project.secret_variables.insert(
+        "token".into(),
+        SecretRef::Env {
+            var: "FASTMAN_TEST_TOKEN".into(),
+        },
+    );
+    let mut ws_req = ApiRequest::new("GET", "Closed socket", "ws://127.0.0.1:1/ws");
+    ws_req.protocol = RequestProtocol::WebSocket;
+    let ws_id = ws_req.id.clone();
+    let mut sse_req = ApiRequest::new("GET", "Filtered feed", format!("http://{sse_addr}/events"));
+    sse_req.protocol = RequestProtocol::ServerSentEvents;
+    let sse_id = sse_req.id.clone();
+    project.collections[0].requests.push(ws_req);
+    project.collections[0].requests.push(sse_req);
+    store.save(&project).unwrap();
+
+    // Invalid hex must fail during argument parsing before attempting to connect.
+    let bad_hex = run_cli(
+        home.path(),
+        &["ws", &project.id, &ws_id, "--send-hex", "zz"],
+    );
+    assert!(!bad_hex.status.success());
+    let stderr = String::from_utf8_lossy(&bad_hex.stderr);
+    assert!(stderr.contains("Invalid hex"), "{stderr}");
+
+    // `--event alert` must filter out `noise` events and redact secrets in `id`.
+    let filtered = run_cli(
+        home.path(),
+        &[
+            "sse",
+            &project.id,
+            &sse_id,
+            "--event",
+            "alert",
+            "--timeout-ms",
+            "5000",
+        ],
+    );
+    assert!(
+        filtered.status.success(),
+        "{}",
+        String::from_utf8_lossy(&filtered.stderr)
+    );
+    let stdout = String::from_utf8(filtered.stdout).unwrap();
+    assert!(!stdout.contains("skip-me"), "{stdout}");
+    assert!(stdout.contains("keep-me"), "{stdout}");
+    assert!(!stdout.contains(SENTINEL), "{stdout}");
+    assert!(stdout.contains("<REDACTED>"), "{stdout}");
+
+    let _ = tokio::time::timeout(Duration::from_secs(2), sse_server).await;
+}

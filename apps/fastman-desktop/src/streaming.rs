@@ -11,6 +11,9 @@ use gpui_kit::*;
 use std::collections::VecDeque;
 use std::time::Duration;
 
+const MAX_STREAM_LINE_BYTES: usize = 4 * 1024;
+const MAX_STREAM_HISTORY_BYTES: usize = 256 * 1024;
+
 pub(super) enum StreamSessionState {
     Ws(WsSession),
     Sse(SseSession),
@@ -23,9 +26,43 @@ pub(super) struct StreamLine {
 
 pub(super) struct StreamPanelState {
     websocket: bool,
-    session: StreamSessionState,
+    session: Option<StreamSessionState>,
+    connecting: bool,
     lines: VecDeque<StreamLine>,
+    total_bytes: usize,
     secrets: Vec<String>,
+}
+
+impl StreamPanelState {
+    fn is_connected(&self) -> bool {
+        self.session.is_some()
+    }
+
+    fn is_active(&self) -> bool {
+        self.connecting || self.session.is_some()
+    }
+}
+
+fn contains_secret_bytes(bytes: &[u8], secrets: &[&str]) -> bool {
+    secrets.iter().any(|secret| {
+        !secret.is_empty()
+            && bytes
+                .windows(secret.len())
+                .any(|window| window == secret.as_bytes())
+    })
+}
+
+fn truncate_utf8(text: String, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = text[..end].to_owned();
+    out.push('…');
+    out
 }
 
 fn hex_preview(bytes: &[u8], max: usize) -> String {
@@ -41,19 +78,29 @@ fn hex_preview(bytes: &[u8], max: usize) -> String {
 
 fn push_line(state: &mut StreamPanelState, kind: &str, text: String) {
     let cap = ProtocolLimits::default().history_messages;
+    let text = truncate_utf8(text, MAX_STREAM_LINE_BYTES);
+    state.total_bytes = state.total_bytes.saturating_add(text.len());
     state.lines.push_back(StreamLine {
         kind: kind.into(),
         text,
     });
-    while state.lines.len() > cap {
-        state.lines.pop_front();
+    while state.lines.len() > cap
+        || (state.total_bytes > MAX_STREAM_HISTORY_BYTES && state.lines.len() > 1)
+    {
+        if let Some(removed) = state.lines.pop_front() {
+            state.total_bytes = state.total_bytes.saturating_sub(removed.text.len());
+        }
     }
 }
 
 impl WorkspaceView {
     pub(super) fn start_stream_session(&mut self, request: ApiRequest, cx: &mut Context<Self>) {
-        if self.stream_session.is_some() {
-            self.set_status("Streaming session already connected", false, cx);
+        if self
+            .stream_session
+            .as_ref()
+            .is_some_and(StreamPanelState::is_active)
+        {
+            self.set_status("Streaming session already active", false, cx);
             return;
         }
         if let Err(error) = self.ensure_http_runtime() {
@@ -64,6 +111,10 @@ impl WorkspaceView {
             );
             return;
         }
+        let Some(runtime) = self.runtime.as_ref() else {
+            self.set_status("Networking runtime unavailable", true, cx);
+            return;
+        };
         self.stream_generation = self.stream_generation.wrapping_add(1);
         let generation = self.stream_generation;
         let websocket = matches!(request.protocol, RequestProtocol::WebSocket);
@@ -76,7 +127,14 @@ impl WorkspaceView {
             .collect();
         let label = request.protocol.label();
         let endpoint = fastman_core::security::redact_url_secrets(&request.url);
-        let runtime = self.runtime.as_ref().expect("runtime initialized");
+        self.stream_session = Some(StreamPanelState {
+            websocket,
+            session: None,
+            connecting: true,
+            lines: VecDeque::new(),
+            total_bytes: 0,
+            secrets,
+        });
         let handle = runtime.spawn(async move {
             if websocket {
                 WsSession::connect(&request, &resolved, WsOptions::default())
@@ -100,23 +158,37 @@ impl WorkspaceView {
             let result = handle.await;
             _ = this.update(cx, |view, cx| {
                 if view.stream_generation != generation {
+                    if let Ok(Ok(session)) = result {
+                        view.close_stream_handle(session);
+                    }
                     return;
                 }
                 match result {
                     Ok(Ok(session)) => {
-                        view.stream_session = Some(StreamPanelState {
-                            websocket,
-                            session,
-                            lines: VecDeque::new(),
-                            secrets,
-                        });
+                        if let Some(state) = &mut view.stream_session {
+                            state.session = Some(session);
+                            state.connecting = false;
+                        } else {
+                            view.close_stream_handle(session);
+                            return;
+                        }
                         view.set_status(format!("{label} connected"), false, cx);
                         view.start_stream_poll(generation, cx);
                     }
                     Ok(Err(error)) => {
+                        if let Some(state) = &mut view.stream_session {
+                            state.connecting = false;
+                            push_line(state, "end", format!("Cannot connect: {error}"));
+                        }
                         view.set_status(format!("Cannot connect: {error}"), true, cx);
                     }
-                    Err(_) => view.set_status("Connection interrupted", true, cx),
+                    Err(_) => {
+                        if let Some(state) = &mut view.stream_session {
+                            state.connecting = false;
+                            push_line(state, "end", "Connection interrupted".into());
+                        }
+                        view.set_status("Connection interrupted", true, cx);
+                    }
                 }
                 cx.notify();
             });
@@ -136,7 +208,9 @@ impl WorkspaceView {
                             return false;
                         }
                         view.poll_stream_events(cx);
-                        view.stream_session.is_some()
+                        view.stream_session
+                            .as_ref()
+                            .is_some_and(StreamPanelState::is_connected)
                     })
                     .unwrap_or(false);
                 if !alive {
@@ -147,18 +221,33 @@ impl WorkspaceView {
         .detach();
     }
 
+    /// Stop any active stream and discard panel history (used when switching requests/protocols).
     pub(super) fn stop_stream_session(&mut self) {
         self.stream_generation = self.stream_generation.wrapping_add(1);
-        if let Some(state) = self.stream_session.take() {
-            self.close_stream_state(state);
+        if let Some(mut state) = self.stream_session.take()
+            && let Some(session) = state.session.take()
+        {
+            self.close_stream_handle(session);
         }
     }
 
-    fn close_stream_state(&self, state: StreamPanelState) {
+    /// Disconnect the active stream while preserving received lines on screen.
+    pub(super) fn disconnect_stream_session(&mut self) {
+        self.stream_generation = self.stream_generation.wrapping_add(1);
+        if let Some(state) = &mut self.stream_session {
+            state.connecting = false;
+            if let Some(session) = state.session.take() {
+                push_line(state, "end", "disconnected".into());
+                self.close_stream_handle(session);
+            }
+        }
+    }
+
+    fn close_stream_handle(&self, session: StreamSessionState) {
         let Some(runtime) = self.runtime.as_ref() else {
             return;
         };
-        match state.session {
+        match session {
             StreamSessionState::Ws(mut session) => {
                 runtime.spawn(async move { session.close().await });
             }
@@ -172,14 +261,17 @@ impl WorkspaceView {
         // Drain first so line history can be mutated without holding the
         // session borrow; the queue bound caps how much can accumulate here.
         enum Drained {
-            Ws(Vec<WsEvent>),
-            Sse(Vec<SseSessionEvent>),
+            Ws(Vec<WsEvent>, bool),
+            Sse(Vec<SseSessionEvent>, bool),
         }
         let drained = {
             let Some(state) = &mut self.stream_session else {
                 return;
             };
-            match &mut state.session {
+            let Some(session) = &mut state.session else {
+                return;
+            };
+            match session {
                 StreamSessionState::Ws(session) => {
                     let mut events = Vec::new();
                     for _ in 0..1000 {
@@ -199,7 +291,8 @@ impl WorkspaceView {
                             _ => break,
                         }
                     }
-                    Drained::Ws(events)
+                    let finished = session.is_finished();
+                    Drained::Ws(events, finished)
                 }
                 StreamSessionState::Sse(session) => {
                     let mut events = Vec::new();
@@ -220,7 +313,8 @@ impl WorkspaceView {
                             _ => break,
                         }
                     }
-                    Drained::Sse(events)
+                    let finished = session.is_finished();
+                    Drained::Sse(events, finished)
                 }
             }
         };
@@ -229,51 +323,78 @@ impl WorkspaceView {
         };
         let secrets_owned = state.secrets.clone();
         let secret_refs: Vec<&str> = secrets_owned.iter().map(String::as_str).collect();
-        let mut ended: Option<String> = None;
+        let mut changed = false;
+        let mut ended: Option<(String, bool)> = None;
         match drained {
-            Drained::Ws(events) => {
+            Drained::Ws(events, finished) => {
                 for event in events {
+                    changed = true;
                     match event {
                         WsEvent::Text(text) => {
                             push_line(state, "in", redact_secrets(&text, &secret_refs));
                         }
                         WsEvent::Binary(bytes) => {
-                            let text =
-                                format!("<{} bytes> {}", bytes.len(), hex_preview(&bytes, 32));
+                            let text = if contains_secret_bytes(&bytes, &secret_refs) {
+                                format!("<{} bytes> <REDACTED>", bytes.len())
+                            } else {
+                                format!("<{} bytes> {}", bytes.len(), hex_preview(&bytes, 32))
+                            };
                             push_line(state, "bin", text);
                         }
-                        WsEvent::Ping(bytes) => push_line(state, "ping", hex_preview(&bytes, 125)),
-                        WsEvent::Pong(bytes) => push_line(state, "pong", hex_preview(&bytes, 125)),
+                        WsEvent::Ping(bytes) => {
+                            let preview = if contains_secret_bytes(&bytes, &secret_refs) {
+                                "<REDACTED>".into()
+                            } else {
+                                hex_preview(&bytes, 125)
+                            };
+                            push_line(state, "ping", preview);
+                        }
+                        WsEvent::Pong(bytes) => {
+                            let preview = if contains_secret_bytes(&bytes, &secret_refs) {
+                                "<REDACTED>".into()
+                            } else {
+                                hex_preview(&bytes, 125)
+                            };
+                            push_line(state, "pong", preview);
+                        }
                         WsEvent::Closed { code, reason } => {
-                            ended = Some(match code {
-                                Some(code) => format!("closed ({code}) {reason}"),
+                            let msg = match code {
+                                Some(code) if !reason.is_empty() => {
+                                    format!("closed ({code}) {reason}")
+                                }
+                                Some(code) => format!("closed ({code})"),
                                 None => "closed".into(),
-                            });
+                            };
+                            ended = Some((msg, false));
                         }
                         WsEvent::Overflowed => {
-                            ended = Some("incoming queue overflowed; session terminated".into());
+                            ended = Some((
+                                "incoming queue overflowed; session terminated".into(),
+                                true,
+                            ));
                         }
                         WsEvent::Failed(msg) => {
-                            ended = Some(redact_secrets(&msg, &secret_refs));
+                            ended = Some((redact_secrets(&msg, &secret_refs), true));
                         }
                     }
                 }
+                if ended.is_none() && finished {
+                    ended = Some(("closed".into(), false));
+                }
             }
-            Drained::Sse(events) => {
+            Drained::Sse(events, finished) => {
                 for event in events {
+                    changed = true;
                     match event {
                         SseSessionEvent::Event(event) => {
+                            let evt_name = redact_secrets(&event.event, &secret_refs);
+                            let data = redact_secrets(&event.data, &secret_refs);
                             let text = match &event.id {
                                 Some(id) => format!(
-                                    "[{id}] {}: {}",
-                                    event.event,
-                                    redact_secrets(&event.data, &secret_refs)
+                                    "[{}] {evt_name}: {data}",
+                                    redact_secrets(id, &secret_refs)
                                 ),
-                                None => format!(
-                                    "{}: {}",
-                                    event.event,
-                                    redact_secrets(&event.data, &secret_refs)
-                                ),
+                                None => format!("{evt_name}: {data}"),
                             };
                             push_line(state, "evt", text);
                         }
@@ -284,35 +405,50 @@ impl WorkspaceView {
                                 format!("reconnect attempt {attempt} in {delay_ms} ms"),
                             );
                         }
-                        SseSessionEvent::Closed => ended = Some("closed".into()),
+                        SseSessionEvent::Closed => ended = Some(("closed".into(), false)),
                         SseSessionEvent::Overflowed => {
-                            ended = Some("incoming queue overflowed; session terminated".into())
+                            ended = Some((
+                                "incoming queue overflowed; session terminated".into(),
+                                true,
+                            ));
                         }
                         SseSessionEvent::Failed(msg) => {
-                            ended = Some(redact_secrets(&msg, &secret_refs))
+                            ended = Some((redact_secrets(&msg, &secret_refs), true));
                         }
                     }
                 }
+                if ended.is_none() && finished {
+                    ended = Some(("closed".into(), false));
+                }
             }
         }
-        if let Some(reason) = ended {
-            if let Some(mut state) = self.stream_session.take() {
-                push_line(&mut state, "end", reason.clone());
-                self.close_stream_state(state);
+        if let Some((reason, is_error)) = ended {
+            changed = true;
+            let handle = if let Some(state) = &mut self.stream_session {
+                state.connecting = false;
+                push_line(state, "end", reason.clone());
+                state.session.take()
+            } else {
+                None
+            };
+            if let Some(session) = handle {
+                self.close_stream_handle(session);
             }
-            self.set_status(reason, true, cx);
+            self.set_status(reason, is_error, cx);
         }
-        cx.notify();
+        if changed {
+            cx.notify();
+        }
     }
     pub(super) fn send_stream_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.stream_input.read(cx).value().to_string();
-        let result = match &self.stream_session {
-            Some(state) if state.websocket => match &state.session {
-                StreamSessionState::Ws(session) => session.send_text(text.clone()),
-                StreamSessionState::Sse(_) => {
-                    Err(ProtocolError::InvalidRequest("SSE sessions cannot send"))
-                }
-            },
+        let result = match self.stream_session.as_ref().and_then(|state| {
+            state
+                .session
+                .as_ref()
+                .map(|session| (state.websocket, session))
+        }) {
+            Some((true, StreamSessionState::Ws(session))) => session.send_text(text.clone()),
             Some(_) => Err(ProtocolError::InvalidRequest(
                 "SSE sessions cannot send messages",
             )),
@@ -322,7 +458,9 @@ impl WorkspaceView {
             Ok(()) => {
                 Self::set_input(&self.stream_input, "", window, cx);
                 if let Some(state) = &mut self.stream_session {
-                    push_line(state, "out", text);
+                    let secrets_owned = state.secrets.clone();
+                    let secret_refs: Vec<&str> = secrets_owned.iter().map(String::as_str).collect();
+                    push_line(state, "out", redact_secrets(&text, &secret_refs));
                 }
             }
             Err(error) => self.set_status(format!("Cannot send: {error}"), true, cx),
@@ -337,7 +475,14 @@ impl WorkspaceView {
         let muted_fg = cx.theme().muted_foreground;
         let mono = cx.theme().mono_font_family.clone();
         let label = self.protocol.label();
-        let connected = self.stream_session.is_some();
+        let connected = self
+            .stream_session
+            .as_ref()
+            .is_some_and(StreamPanelState::is_connected);
+        let connecting = self
+            .stream_session
+            .as_ref()
+            .is_some_and(|state| state.connecting);
         let websocket = self
             .stream_session
             .as_ref()
@@ -361,14 +506,14 @@ impl WorkspaceView {
                     })),
             );
         }
-        actions = if connected {
+        actions = if connected || connecting {
             actions.child(
                 Button::new("stream-disconnect")
                     .small()
                     .primary()
-                    .label("Disconnect")
+                    .label(if connecting { "Cancel" } else { "Disconnect" })
                     .on_click(cx.listener(|view, _, _, cx| {
-                        view.stop_stream_session();
+                        view.disconnect_stream_session();
                         view.set_status("Disconnected", false, cx);
                         cx.notify();
                     })),
@@ -403,7 +548,13 @@ impl WorkspaceView {
                     .font_weight(FontWeight::MEDIUM)
                     .child(format!(
                         "{label} session{}",
-                        if connected { " · connected" } else { "" }
+                        if connected {
+                            " · connected"
+                        } else if connecting {
+                            " · connecting…"
+                        } else {
+                            ""
+                        }
                     )),
             )
             .child(actions);
@@ -415,9 +566,9 @@ impl WorkspaceView {
             .overflow_y_scroll()
             .py_1();
         match &self.stream_session {
-            Some(state) => {
+            Some(state) if !state.lines.is_empty() || connected || connecting => {
                 // Render the newest window; the ring buffer keeps at most the
-                // protocol history cap and older lines scroll out of view.
+                // protocol history cap and byte cap.
                 for line in state.lines.iter().rev().take(100).rev() {
                     body = body.child(
                         div()
@@ -445,7 +596,7 @@ impl WorkspaceView {
                     );
                 }
             }
-            None => {
+            _ => {
                 body = body.child(
                     div().px_3().py_2().text_size(px(11.5)).text_color(muted_fg).child(
                         "No session. Press Connect (or Send) to open the stream; payloads stay in memory and are never saved.",

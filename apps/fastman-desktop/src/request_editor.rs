@@ -5,7 +5,7 @@ use crate::theme::{
 use anyhow::{Context as _, Result};
 use fastman_core::{ApiRequest, Auth, HttpBody, KeyValue, RequestProtocol};
 use gpui_kit::component::{
-    ActiveTheme as _, Sizable as _,
+    ActiveTheme as _, Disableable as _, Sizable as _,
     alert::Alert,
     button::{Button, ButtonVariants as _},
     empty::{
@@ -503,9 +503,13 @@ impl WorkspaceView {
                         Button::new("method")
                             .ghost()
                             .small()
-                            .dropdown_caret(true)
+                            .disabled(!current_protocol.is_http())
+                            .dropdown_caret(current_protocol.is_http())
                             .child(method_badge(&self.method, None, cx))
                             .dropdown_menu(move |mut menu, _, _| {
+                                if !current_protocol.is_http() {
+                                    return menu;
+                                }
                                 for method in METHODS {
                                     let view = method_view.clone();
                                     let checked = current_method == *method;
@@ -545,11 +549,15 @@ impl WorkspaceView {
                                             .checked(checked)
                                             .on_click(move |_, _, cx| {
                                                 let _ = view.update(cx, |view, cx| {
-                                                    view.protocol = protocol;
-                                                    if !protocol.is_http() {
-                                                        view.method = "GET".into();
+                                                    if view.protocol != protocol {
+                                                        view.stop_stream_session();
+                                                        view.protocol = protocol;
+                                                        if !protocol.is_http() {
+                                                            view.method = "GET".into();
+                                                            view.body_kind = BodyKind::None;
+                                                        }
+                                                        view.mark_dirty(cx);
                                                     }
-                                                    view.mark_dirty(cx);
                                                 });
                                             }),
                                     );

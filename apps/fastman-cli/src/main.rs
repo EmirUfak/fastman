@@ -10,12 +10,16 @@ use fastman_core::{
 use std::path::Path;
 use std::time::Duration;
 
+enum WsOutbound {
+    Text(String),
+    Binary(Vec<u8>),
+}
+
 struct StreamArgs {
     project_id: String,
     request_id: String,
     env_selector: Option<String>,
-    sends: Vec<String>,
-    send_hex: Vec<String>,
+    sends: Vec<WsOutbound>,
     wait_for: Option<String>,
     event_type: Option<String>,
     max_events: usize,
@@ -79,7 +83,6 @@ fn parse_stream_args(args: Vec<String>, websocket: bool) -> Result<StreamArgs> {
         request_id: String::new(),
         env_selector: None,
         sends: Vec::new(),
-        send_hex: Vec::new(),
         wait_for: None,
         event_type: None,
         max_events: 100,
@@ -116,13 +119,14 @@ fn parse_stream_args(args: Vec<String>, websocket: bool) -> Result<StreamArgs> {
         };
         match flag.as_str() {
             "--env" => opts.env_selector = Some(take_value(&mut iter, &inline_value, "--env")?),
-            "--send" if websocket => {
-                opts.sends
-                    .push(take_value(&mut iter, &inline_value, "--send")?)
-            }
+            "--send" if websocket => opts.sends.push(WsOutbound::Text(take_value(
+                &mut iter,
+                &inline_value,
+                "--send",
+            )?)),
             "--send-hex" if websocket => {
-                opts.send_hex
-                    .push(take_value(&mut iter, &inline_value, "--send-hex")?)
+                let raw = take_value(&mut iter, &inline_value, "--send-hex")?;
+                opts.sends.push(WsOutbound::Binary(decode_hex(&raw)?));
             }
             "--wait-for" => {
                 opts.wait_for = Some(take_value(&mut iter, &inline_value, "--wait-for")?)
@@ -478,7 +482,7 @@ async fn main() -> Result<()> {
             let websocket = command == "ws";
             let opts = parse_stream_args(args.collect(), websocket)?;
             let (request, resolved) = load_request(&store, &opts, websocket)?;
-            if !request.verify_tls && request.url.starts_with("wss:") {
+            if !request.verify_tls {
                 eprintln!("Warning: TLS certificate verification is disabled for this request.");
             }
             let secrets_owned: Vec<String> = resolved
@@ -504,14 +508,14 @@ async fn main() -> Result<()> {
                     "{}",
                     serde_json::json!({
                         "type": "connected",
-                        "subprotocol": session.negotiated_subprotocol(),
+                        "subprotocol": session.negotiated_subprotocol().map(sanitize_terminal_line),
                     })
                 );
-                for text in &opts.sends {
-                    session.send_text(text.clone())?;
-                }
-                for hex in &opts.send_hex {
-                    session.send_binary(decode_hex(hex)?)?;
+                for message in &opts.sends {
+                    match message {
+                        WsOutbound::Text(text) => session.send_text(text.clone())?,
+                        WsOutbound::Binary(bytes) => session.send_binary(bytes.clone())?,
+                    }
                 }
                 'ws_loop: loop {
                     if printed >= opts.max_events {
@@ -565,16 +569,26 @@ async fn main() -> Result<()> {
                             printed += 1;
                         }
                         WsEvent::Ping(bytes) => {
+                            let shown = if contains_secret_bytes(bytes, &secrets) {
+                                b"<REDACTED>".to_vec()
+                            } else {
+                                bytes.clone()
+                            };
                             println!(
                                 "{}",
-                                serde_json::json!({ "type": "ping", "data_hex": encode_hex(bytes) })
+                                serde_json::json!({ "type": "ping", "data_hex": encode_hex(&shown) })
                             );
                             printed += 1;
                         }
                         WsEvent::Pong(bytes) => {
+                            let shown = if contains_secret_bytes(bytes, &secrets) {
+                                b"<REDACTED>".to_vec()
+                            } else {
+                                bytes.clone()
+                            };
                             println!(
                                 "{}",
-                                serde_json::json!({ "type": "pong", "data_hex": encode_hex(bytes) })
+                                serde_json::json!({ "type": "pong", "data_hex": encode_hex(&shown) })
                             );
                             printed += 1;
                         }
@@ -643,11 +657,13 @@ async fn main() -> Result<()> {
                         SseSessionEvent::Event(found) => {
                             let type_ok =
                                 opts.event_type.as_deref().is_none_or(|t| found.event == t);
-                            if type_ok
-                                && opts
-                                    .wait_for
-                                    .as_deref()
-                                    .is_some_and(|n| found.data.contains(n))
+                            if !type_ok {
+                                continue;
+                            }
+                            if opts
+                                .wait_for
+                                .as_deref()
+                                .is_some_and(|n| found.data.contains(n))
                             {
                                 matched = true;
                             }
@@ -655,9 +671,9 @@ async fn main() -> Result<()> {
                                 "{}",
                                 serde_json::json!({
                                     "type": "event",
-                                    "event": sanitize_terminal_line(&found.event),
+                                    "event": sanitize_terminal_line(&redact_secrets(&found.event, &secrets)),
                                     "data": sanitize_terminal_line(&redact_secrets(&found.data, &secrets)),
-                                    "id": found.id.as_deref().map(sanitize_terminal_line),
+                                    "id": found.id.as_deref().map(|id| sanitize_terminal_line(&redact_secrets(id, &secrets))),
                                 })
                             );
                             printed += 1;

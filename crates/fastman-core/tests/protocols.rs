@@ -9,9 +9,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tokio_tungstenite::tungstenite::protocol::Message;
 use tokio_tungstenite::tungstenite::protocol::frame::Frame;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::{Data as OpData, OpCode};
-use tokio_tungstenite::tungstenite::protocol::{Message, WebSocketConfig};
 
 const SENTINEL: &str = "SENTINEL-SECRET-VALUE-1234567890";
 
@@ -249,15 +249,25 @@ async fn websocket_incoming_overflow_terminates_bounded_session() {
     .unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;
     let mut texts = 0usize;
+    let mut saw_overflow = false;
     while let Ok(Some(event)) = session.try_recv() {
-        if matches!(event, WsEvent::Text(_)) {
-            texts += 1;
+        match event {
+            WsEvent::Text(_) => texts += 1,
+            WsEvent::Overflowed => {
+                saw_overflow = true;
+                break;
+            }
+            _ => {}
         }
         if texts > 10 {
             break;
         }
     }
     assert!(texts <= 2, "bounded queue leaked {texts} events");
+    assert!(
+        saw_overflow,
+        "overflow must deliver WsEvent::Overflowed after buffered messages"
+    );
     session.close().await;
     let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
 }
@@ -558,4 +568,238 @@ async fn sse_wrong_content_type_and_http_error_are_terminal() {
     server.abort();
 }
 
-async fn _unused(_cfg: WebSocketConfig) {}
+#[tokio::test]
+async fn wss_connect_initializes_tls_provider_without_panicking() {
+    for verify_tls in [true, false] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                drop(stream);
+            }
+        });
+        let mut req = ws_request(format!("wss://{addr}/socket"));
+        req.verify_tls = verify_tls;
+        req.timeout_ms = 2_000;
+        let err = WsSession::connect(&req, &resolved(&[], &[]), WsOptions::default())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, fastman_core::protocols::ProtocolError::Transport(_)),
+            "expected TLS/transport error for verify_tls={verify_tls}, got {err:?}"
+        );
+        let _ = server.await;
+    }
+}
+
+#[tokio::test]
+async fn websocket_outgoing_enforces_configured_max_message_bytes() {
+    let (url, _recorded, server) = start_ws(WsBehavior::Echo).await;
+    let req = ws_request(url);
+    let mut session = WsSession::connect(
+        &req,
+        &resolved(&[], &[]),
+        WsOptions {
+            subprotocols: vec![],
+            limits: ProtocolLimits {
+                max_message_bytes: 8,
+                ..ProtocolLimits::default()
+            },
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        session.send_text("123456789"),
+        Err(fastman_core::protocols::ProtocolError::TooLarge(8))
+    ));
+    assert!(matches!(
+        session.send_binary(vec![0u8; 9]),
+        Err(fastman_core::protocols::ProtocolError::TooLarge(8))
+    ));
+    session.send_text("123").unwrap();
+    let got = session
+        .wait_for_text("echo:123", Duration::from_secs(3))
+        .await
+        .unwrap();
+    assert_eq!(got.event, WsEvent::Text("echo:123".into()));
+    session.close().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
+}
+
+#[tokio::test]
+async fn sse_overflow_missing_content_type_http_error_and_midstream_drop() {
+    // Missing Content-Type must be rejected.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let _ = read_request_head(&mut stream).await;
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\ndata: hi\n\n")
+            .await
+            .unwrap();
+    });
+    let mut session = SseSession::connect(
+        sse_request(format!("http://{addr}/no-ct")),
+        resolved(&[], &[]),
+        SseOptions::default(),
+    )
+    .await
+    .unwrap();
+    let err = session
+        .wait_for(None, None, Duration::from_secs(3))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("text/event-stream"), "{err}");
+    let _ = server.await;
+
+    // Non-2xx status must be terminal Failed.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let _ = read_request_head(&mut stream).await;
+        stream
+            .write_all(b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+    });
+    let mut session = SseSession::connect(
+        sse_request(format!("http://{addr}/503")),
+        resolved(&[], &[]),
+        SseOptions::default(),
+    )
+    .await
+    .unwrap();
+    let err = session
+        .wait_for(None, None, Duration::from_secs(3))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("503"), "{err}");
+    let _ = server.await;
+
+    // Incoming SSE queue overflow must deliver SseSessionEvent::Overflowed.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let _ = read_request_head(&mut stream).await;
+        let mut payload =
+            String::from("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n");
+        for i in 0..20 {
+            payload.push_str(&format!("data: evt-{i}\n\n"));
+        }
+        let _ = stream.write_all(payload.as_bytes()).await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    });
+    let mut session = SseSession::connect(
+        sse_request(format!("http://{addr}/flood")),
+        resolved(&[], &[]),
+        SseOptions {
+            limits: ProtocolLimits {
+                queue_messages: 2,
+                ..ProtocolLimits::default()
+            },
+            ..SseOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let mut events = 0usize;
+    let mut saw_overflow = false;
+    while let Ok(Some(ev)) = session.try_recv() {
+        match ev {
+            SseSessionEvent::Event(_) => events += 1,
+            SseSessionEvent::Overflowed => {
+                saw_overflow = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(events <= 2);
+    assert!(saw_overflow, "SSE overflow must deliver Overflowed event");
+    session.close().await;
+    server.abort();
+
+    // Mid-stream truncated chunked body without reconnect must emit Failed, not Closed.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let _ = read_request_head(&mut stream).await;
+        let _ = stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n9\r\ndata: a\n\n\r\n",
+            )
+            .await;
+        // Close without terminating 0-length chunk.
+        drop(stream);
+    });
+    let mut session = SseSession::connect(
+        sse_request(format!("http://{addr}/drop")),
+        resolved(&[], &[]),
+        SseOptions::default(),
+    )
+    .await
+    .unwrap();
+    let mut saw_failed = false;
+    while let Some(ev) = session.recv().await {
+        if matches!(ev, SseSessionEvent::Failed(_)) {
+            saw_failed = true;
+            break;
+        }
+        assert!(
+            !matches!(ev, SseSessionEvent::Closed),
+            "mid-stream transport drop must not report clean Closed"
+        );
+    }
+    assert!(
+        saw_failed,
+        "expected SseSessionEvent::Failed on mid-stream drop"
+    );
+    let _ = server.await;
+}
+
+#[test]
+fn streaming_requests_are_rejected_by_storage_http_export_and_curl() {
+    use fastman_core::{ChainStep, HttpEngine, Project, ProjectStore, RequestChain, curl, export};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = ProjectStore::at(dir.path());
+    let mut project = Project::new("Stream Guards");
+    let mut non_get = ws_request("ws://127.0.0.1:1/ws".into());
+    non_get.method = "POST".into();
+    project.collections[0].requests.push(non_get);
+    assert!(store.save(&project).is_err());
+
+    project.collections[0].requests[0].method = "GET".into();
+    let ws_id = project.collections[0].requests[0].id.clone();
+    project.chains.push(RequestChain {
+        id: "bad-chain".into(),
+        name: "Bad".into(),
+        version: 1,
+        steps: vec![ChainStep::new(ws_id)],
+    });
+    assert!(store.save(&project).is_err());
+
+    let ws = ws_request("ws://127.0.0.1:1/ws".into());
+    assert!(curl::to_curl_export(&ws, &Default::default(), false).is_err());
+    let mut export_proj = Project::new("Export Guard");
+    let col_id = export_proj.collections[0].id.clone();
+    export_proj.collections[0].requests.push(ws.clone());
+    let exported = export::postman(&export_proj, &col_id).unwrap();
+    assert!(
+        exported.warnings.iter().any(|w| w.contains("not exported")
+            || w.contains("streaming")
+            || w.contains("WebSocket")),
+        "expected Postman export warning for streaming request, got {:?}",
+        exported.warnings
+    );
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let engine = HttpEngine::new().unwrap();
+    assert!(rt.block_on(engine.send(&ws, &Default::default())).is_err());
+}

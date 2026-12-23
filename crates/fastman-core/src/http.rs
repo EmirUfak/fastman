@@ -233,7 +233,10 @@ fn url_contains_secret(raw: &str, secret_values: &[&str]) -> bool {
     })
 }
 
-fn sanitize_reqwest_error(err: reqwest::Error, secret_values: &[&str]) -> reqwest::Error {
+pub(crate) fn sanitize_reqwest_error(
+    err: reqwest::Error,
+    secret_values: &[&str],
+) -> reqwest::Error {
     let has_sensitive_url = err.url().is_some_and(|url| {
         url.query().is_some()
             || !url.username().is_empty()

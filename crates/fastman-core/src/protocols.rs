@@ -7,17 +7,19 @@
 //! silently dropping events. Outgoing sends never block the caller; a full
 //! queue is reported as [`ProtocolError::QueueFull`].
 
-use crate::http::{encode_base64, interpolate_resolved, request_timeout_for};
+use crate::http::{
+    encode_base64, interpolate_resolved, request_timeout_for, sanitize_reqwest_error,
+};
 use crate::model::{ApiRequest, Auth, HttpBody, KeyValue, RequestProtocol};
 use crate::secrets::ResolvedVariables;
-use crate::security::redact_url_secrets;
+use crate::security::{percent_decode, redact_url_secrets};
 use crate::template;
 use futures_util::{SinkExt, StreamExt};
 use reqwest::Url;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 const MAX_LIMIT_BYTES: usize = 16 * 1024 * 1024;
@@ -141,7 +143,42 @@ pub fn redact_secrets(text: &str, secrets: &[&str]) -> String {
 
 fn sanitize(message: &str, secrets: &[String]) -> String {
     let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
-    redact_secrets(message, &refs)
+    let redacted = redact_secrets(message, &refs);
+    // Catch percent-encoded secrets in URLs embedded in transport errors.
+    if refs
+        .iter()
+        .any(|secret| !secret.is_empty() && percent_decode(&redacted).contains(secret))
+    {
+        redacted
+            .split_whitespace()
+            .map(|token| {
+                if token.contains("://")
+                    && refs
+                        .iter()
+                        .any(|s| !s.is_empty() && percent_decode(token).contains(s))
+                {
+                    "<REDACTED_URL>"
+                } else {
+                    token
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    } else {
+        redacted
+    }
+}
+
+fn set_terminal<T>(slot: &Mutex<Option<T>>, event: T) {
+    if let Ok(mut guard) = slot.lock()
+        && guard.is_none()
+    {
+        *guard = Some(event);
+    }
+}
+
+fn take_terminal<T>(slot: &Mutex<Option<T>>) -> Option<T> {
+    slot.lock().ok().and_then(|mut guard| guard.take())
 }
 
 fn resolve<'a>(
@@ -386,15 +423,17 @@ fn sanitize_reason(text: &str) -> String {
 
 enum WsCommand {
     Send(tokio_tungstenite::tungstenite::protocol::Message),
-    Close,
 }
 
 pub struct WsSession {
     cmd_tx: Option<mpsc::Sender<WsCommand>>,
+    close_tx: Option<oneshot::Sender<()>>,
     event_rx: mpsc::Receiver<WsEvent>,
+    terminal: Arc<Mutex<Option<WsEvent>>>,
     task: Option<JoinHandle<()>>,
     negotiated: Option<String>,
     secrets: Vec<String>,
+    max_message_bytes: usize,
 }
 
 /// Options for [`WsSession::connect`].
@@ -448,10 +487,15 @@ impl WsSession {
         let mut config = WebSocketConfig::default();
         config.max_message_size = Some(limits.max_message_bytes);
         config.max_frame_size = Some(limits.max_message_bytes);
-        let connector = if url.scheme() == "wss" && !request.verify_tls {
-            Some(tokio_tungstenite::Connector::Rustls(Arc::new(
-                insecure_rustls_config(),
-            )))
+        let connector = if url.scheme() == "wss" {
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+            if !request.verify_tls {
+                Some(tokio_tungstenite::Connector::Rustls(Arc::new(
+                    insecure_rustls_config(),
+                )))
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -474,17 +518,31 @@ impl WsSession {
             .map(str::to_owned);
         drop(response);
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<WsCommand>(limits.queue_messages);
+        let (close_tx, close_rx) = oneshot::channel::<()>();
         let (event_tx, event_rx) = mpsc::channel::<WsEvent>(limits.queue_messages);
+        let terminal = Arc::new(Mutex::new(None));
+        let task_terminal = Arc::clone(&terminal);
         let task_secrets = secrets.clone();
         let task = tokio::spawn(async move {
-            ws_task(socket, &mut cmd_rx, event_tx, task_secrets).await;
+            ws_task(
+                socket,
+                &mut cmd_rx,
+                close_rx,
+                event_tx,
+                task_terminal,
+                task_secrets,
+            )
+            .await;
         });
         Ok(Self {
             cmd_tx: Some(cmd_tx),
+            close_tx: Some(close_tx),
             event_rx,
+            terminal,
             task: Some(task),
             negotiated,
             secrets,
+            max_message_bytes: limits.max_message_bytes,
         })
     }
 
@@ -508,8 +566,8 @@ impl WsSession {
 
     pub fn send_text(&self, text: impl Into<String>) -> Result<(), ProtocolError> {
         let text = text.into();
-        if text.len() > MAX_LIMIT_BYTES {
-            return Err(ProtocolError::TooLarge(MAX_LIMIT_BYTES));
+        if text.len() > self.max_message_bytes {
+            return Err(ProtocolError::TooLarge(self.max_message_bytes));
         }
         self.send_command(WsCommand::Send(
             tokio_tungstenite::tungstenite::protocol::Message::text(text),
@@ -517,8 +575,8 @@ impl WsSession {
     }
 
     pub fn send_binary(&self, bytes: Vec<u8>) -> Result<(), ProtocolError> {
-        if bytes.len() > MAX_LIMIT_BYTES {
-            return Err(ProtocolError::TooLarge(MAX_LIMIT_BYTES));
+        if bytes.len() > self.max_message_bytes {
+            return Err(ProtocolError::TooLarge(self.max_message_bytes));
         }
         self.send_command(WsCommand::Send(
             tokio_tungstenite::tungstenite::protocol::Message::binary(bytes),
@@ -537,7 +595,10 @@ impl WsSession {
     }
 
     pub async fn recv(&mut self) -> Option<WsEvent> {
-        self.event_rx.recv().await
+        match self.event_rx.recv().await {
+            Some(event) => Some(event),
+            None => take_terminal(&self.terminal),
+        }
     }
 
     /// Non-blocking drain for UI pollers. `Ok(None)` means no event is ready.
@@ -545,7 +606,7 @@ impl WsSession {
         match self.event_rx.try_recv() {
             Ok(event) => Ok(Some(event)),
             Err(mpsc::error::TryRecvError::Empty) => Ok(None),
-            Err(mpsc::error::TryRecvError::Disconnected) => Ok(None),
+            Err(mpsc::error::TryRecvError::Disconnected) => Ok(take_terminal(&self.terminal)),
         }
     }
 
@@ -563,7 +624,7 @@ impl WsSession {
         let mut skipped = 0usize;
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
-            let Some(event) = (tokio::time::timeout_at(deadline, self.event_rx.recv()).await)
+            let Some(event) = (tokio::time::timeout_at(deadline, self.recv()).await)
                 .map_err(|_| ProtocolError::Timeout)?
             else {
                 return Err(ProtocolError::Closed);
@@ -592,8 +653,9 @@ impl WsSession {
 
     /// Send a clean close frame and wait briefly for the task to finish.
     pub async fn close(&mut self) {
-        if let Some(tx) = self.cmd_tx.take() {
-            let _ = tx.try_send(WsCommand::Close);
+        self.cmd_tx = None;
+        if let Some(tx) = self.close_tx.take() {
+            let _ = tx.send(());
         }
         if let Some(task) = self.task.take() {
             let abort = task.abort_handle();
@@ -622,23 +684,29 @@ async fn ws_task(
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
     >,
     cmd_rx: &mut mpsc::Receiver<WsCommand>,
+    mut close_rx: oneshot::Receiver<()>,
     event_tx: mpsc::Sender<WsEvent>,
+    terminal: Arc<Mutex<Option<WsEvent>>>,
     secrets: Vec<String>,
 ) {
     use tokio_tungstenite::tungstenite::protocol::Message;
     loop {
         tokio::select! {
             biased;
+            _ = &mut close_rx => {
+                let _ = socket.close(None).await;
+                break;
+            }
             cmd = cmd_rx.recv() => {
                 match cmd {
                     Some(WsCommand::Send(message)) => {
                         if let Err(e) = socket.send(message).await {
-                            let _ = event_tx.try_send(WsEvent::Failed(sanitize(&e.to_string(), &secrets)));
+                            set_terminal(&terminal, WsEvent::Failed(sanitize(&e.to_string(), &secrets)));
                             break;
                         }
                     }
-                    Some(WsCommand::Close) | None => {
-                        let _ = socket.send(Message::Close(None)).await;
+                    None => {
+                        let _ = socket.close(None).await;
                         break;
                     }
                 }
@@ -656,7 +724,13 @@ async fn ws_task(
                                     Some(f) => (Some(u16::from(f.code)), f.reason.to_string()),
                                     None => (None, String::new()),
                                 };
-                                let _ = event_tx.try_send(WsEvent::Closed { code, reason: sanitize(&reason, &secrets) });
+                                set_terminal(
+                                    &terminal,
+                                    WsEvent::Closed {
+                                        code,
+                                        reason: sanitize(&reason, &secrets),
+                                    },
+                                );
                                 break;
                             }
                             Message::Frame(_) => None,
@@ -664,15 +738,24 @@ async fn ws_task(
                         if let Some(event) = event
                             && event_tx.try_send(event).is_err()
                         {
-                            let _ = event_tx.try_send(WsEvent::Overflowed);
+                            set_terminal(&terminal, WsEvent::Overflowed);
                             break;
                         }
                     }
                     Some(Err(e)) => {
-                        let _ = event_tx.try_send(WsEvent::Failed(sanitize(&e.to_string(), &secrets)));
+                        set_terminal(&terminal, WsEvent::Failed(sanitize(&e.to_string(), &secrets)));
                         break;
                     }
-                    None => break,
+                    None => {
+                        set_terminal(
+                            &terminal,
+                            WsEvent::Closed {
+                                code: None,
+                                reason: String::new(),
+                            },
+                        );
+                        break;
+                    }
                 }
             }
         }
@@ -748,17 +831,15 @@ fn insecure_rustls_config() -> rustls::ClientConfig {
             Ok(HandshakeSignatureValid::assertion())
         }
         fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-            vec![
-                SignatureScheme::RSA_PKCS1_SHA1,
-                SignatureScheme::ECDSA_NISTP256_SHA256,
-                SignatureScheme::ED25519,
-                SignatureScheme::RSA_PSS_SHA256,
-                SignatureScheme::RSA_PKCS1_SHA256,
-                SignatureScheme::RSA_PKCS1_SHA512,
-            ]
+            rustls::crypto::aws_lc_rs::default_provider()
+                .signature_verification_algorithms
+                .supported_schemes()
         }
     }
-    rustls::ClientConfig::builder()
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("aws-lc-rs supports default TLS versions")
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(NoVerifier))
         .with_no_client_auth()
@@ -822,6 +903,7 @@ pub(crate) struct SseParser {
     line: Vec<u8>,
     cr_pending: bool,
     data_lines: Vec<String>,
+    data_bytes: usize,
     event_type: String,
     last_id: Option<String>,
     retry_ms: Option<u64>,
@@ -837,6 +919,7 @@ impl SseParser {
             line: Vec::new(),
             cr_pending: false,
             data_lines: Vec::new(),
+            data_bytes: 0,
             event_type: String::new(),
             last_id: None,
             retry_ms: None,
@@ -907,8 +990,11 @@ impl SseParser {
     }
 
     pub(crate) fn finish(&mut self) {
+        self.prefix.clear();
+        self.prefix_done = false;
         self.line.clear();
         self.data_lines.clear();
+        self.data_bytes = 0;
         self.event_type.clear();
         self.cr_pending = false;
     }
@@ -918,8 +1004,7 @@ impl SseParser {
         let line = String::from_utf8_lossy(&line).into_owned();
         if line.is_empty() {
             if !self.data_lines.is_empty() {
-                let data_len: usize = self.data_lines.iter().map(|d| d.len() + 1).sum();
-                if data_len > self.max_data_bytes {
+                if self.data_bytes > self.max_data_bytes {
                     return Err(ProtocolError::TooLarge(self.max_data_bytes));
                 }
                 events.push(SseEvent {
@@ -933,6 +1018,7 @@ impl SseParser {
                 });
             }
             self.data_lines.clear();
+            self.data_bytes = 0;
             self.event_type.clear();
             return Ok(());
         }
@@ -946,10 +1032,11 @@ impl SseParser {
         };
         match field {
             "data" => {
-                let current: usize = self.data_lines.iter().map(|d| d.len() + 1).sum();
-                if current + value.len() + 1 > self.max_data_bytes {
+                let added = value.len() + usize::from(!self.data_lines.is_empty());
+                if self.data_bytes.saturating_add(added) > self.max_data_bytes {
                     return Err(ProtocolError::TooLarge(self.max_data_bytes));
                 }
+                self.data_bytes += added;
                 self.data_lines.push(value.to_owned());
             }
             "event" => self.event_type = value.to_owned(),
@@ -992,13 +1079,10 @@ impl Default for SseOptions {
     }
 }
 
-enum SseCommand {
-    Close,
-}
-
 pub struct SseSession {
-    cmd_tx: Option<mpsc::Sender<SseCommand>>,
+    close_tx: Option<oneshot::Sender<()>>,
     event_rx: mpsc::Receiver<SseSessionEvent>,
+    terminal: Arc<Mutex<Option<SseSessionEvent>>>,
     task: Option<JoinHandle<()>>,
     secrets: Vec<String>,
 }
@@ -1024,7 +1108,9 @@ impl SseSession {
             .map(str::to_owned)
             .collect();
         let (event_tx, event_rx) = mpsc::channel(limits.queue_messages);
-        let (cmd_tx, mut cmd_rx) = mpsc::channel::<SseCommand>(1);
+        let (close_tx, close_rx) = oneshot::channel::<()>();
+        let terminal = Arc::new(Mutex::new(None));
+        let task_terminal = Arc::clone(&terminal);
         let task_secrets = secrets.clone();
         let task = tokio::spawn(async move {
             sse_task(
@@ -1035,13 +1121,15 @@ impl SseSession {
                 limits,
                 task_secrets,
                 event_tx,
-                &mut cmd_rx,
+                task_terminal,
+                close_rx,
             )
             .await;
         });
         Ok(Self {
-            cmd_tx: Some(cmd_tx),
+            close_tx: Some(close_tx),
             event_rx,
+            terminal,
             task: Some(task),
             secrets,
         })
@@ -1052,15 +1140,17 @@ impl SseSession {
     }
 
     pub async fn recv(&mut self) -> Option<SseSessionEvent> {
-        self.event_rx.recv().await
+        match self.event_rx.recv().await {
+            Some(event) => Some(event),
+            None => take_terminal(&self.terminal),
+        }
     }
 
     pub fn try_recv(&mut self) -> Result<Option<SseSessionEvent>, ProtocolError> {
         match self.event_rx.try_recv() {
             Ok(event) => Ok(Some(event)),
-            Err(mpsc::error::TryRecvError::Empty | mpsc::error::TryRecvError::Disconnected) => {
-                Ok(None)
-            }
+            Err(mpsc::error::TryRecvError::Empty) => Ok(None),
+            Err(mpsc::error::TryRecvError::Disconnected) => Ok(take_terminal(&self.terminal)),
         }
     }
 
@@ -1079,7 +1169,7 @@ impl SseSession {
         let mut skipped = 0usize;
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
-            let Some(event) = (tokio::time::timeout_at(deadline, self.event_rx.recv()).await)
+            let Some(event) = (tokio::time::timeout_at(deadline, self.recv()).await)
                 .map_err(|_| ProtocolError::Timeout)?
             else {
                 return Err(ProtocolError::Closed);
@@ -1107,8 +1197,8 @@ impl SseSession {
     }
 
     pub async fn close(&mut self) {
-        if let Some(tx) = self.cmd_tx.take() {
-            let _ = tx.try_send(SseCommand::Close);
+        if let Some(tx) = self.close_tx.take() {
+            let _ = tx.send(());
         }
         if let Some(task) = self.task.take() {
             let abort = task.abort_handle();
@@ -1144,7 +1234,10 @@ fn sse_client(verify_tls: bool) -> Result<reqwest::Client, ProtocolError> {
             RedirectDecision::TooMany => attempt.error("too many redirects"),
         }
     });
-    let mut builder = reqwest::Client::builder().referer(false).redirect(policy);
+    let mut builder = reqwest::Client::builder()
+        .no_proxy()
+        .referer(false)
+        .redirect(policy);
     if !verify_tls {
         builder = builder.danger_accept_invalid_certs(true);
     }
@@ -1162,44 +1255,50 @@ async fn sse_task(
     limits: ProtocolLimits,
     secrets: Vec<String>,
     event_tx: mpsc::Sender<SseSessionEvent>,
-    cmd_rx: &mut mpsc::Receiver<SseCommand>,
+    terminal: Arc<Mutex<Option<SseSessionEvent>>>,
+    mut close_rx: oneshot::Receiver<()>,
 ) {
-    let emit = |event: SseSessionEvent, tx: &mpsc::Sender<SseSessionEvent>| -> bool {
-        tx.try_send(event).is_ok()
-    };
+    let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
     let client = match sse_client(request.verify_tls) {
         Ok(client) => client,
         Err(e) => {
-            let _ = emit(SseSessionEvent::Failed(e.to_string()), &event_tx);
+            set_terminal(&terminal, SseSessionEvent::Failed(e.to_string()));
             return;
         }
     };
     let mut parser = SseParser::new(limits);
     let mut attempt: u32 = 0;
-    'connect: loop {
+    loop {
+        let resume_id = parser
+            .last_event_id()
+            .and_then(|id| reqwest::header::HeaderValue::from_str(id).ok());
         let mut builder = client.get(url.clone());
         for (name, value) in &headers {
+            if resume_id.is_some() && name == "last-event-id" {
+                continue;
+            }
             builder = builder.header(name.as_str(), value.as_str());
         }
         builder = builder
             .header("accept", "text/event-stream")
             .header("cache-control", "no-cache");
-        if let Some(id) = parser.last_event_id() {
+        if let Some(id) = resume_id {
             builder = builder.header("last-event-id", id);
         }
         let response = tokio::select! {
             biased;
-            cmd = cmd_rx.recv() => { let _ = cmd; break 'connect; }
+            _ = &mut close_rx => return,
             result = tokio::time::timeout(request_timeout_for(&request), builder.send()) => {
                 match result {
                     Err(_) => {
-                        let _ = emit(SseSessionEvent::Failed("connect timed out".into()), &event_tx);
-                        break 'connect;
+                        set_terminal(&terminal, SseSessionEvent::Failed("connect timed out".into()));
+                        return;
                     }
                     Ok(Err(e)) => {
-                        let msg = sanitize(&redact_url_secrets(&e.to_string()), &secrets);
-                        if !emit(SseSessionEvent::Failed(msg), &event_tx) { break 'connect; }
-                        break 'connect;
+                        let cleaned = sanitize_reqwest_error(e, &secret_refs);
+                        let msg = sanitize(&cleaned.to_string(), &secrets);
+                        set_terminal(&terminal, SseSessionEvent::Failed(msg));
+                        return;
                     }
                     Ok(Ok(response)) => response,
                 }
@@ -1207,28 +1306,28 @@ async fn sse_task(
         };
         if !response.status().is_success() {
             let msg = format!("server returned HTTP {}", response.status().as_u16());
-            let _ = emit(SseSessionEvent::Failed(msg), &event_tx);
-            break 'connect;
+            set_terminal(&terminal, SseSessionEvent::Failed(msg));
+            return;
         }
-        if let Some(ct) = response
+        let is_event_stream = response
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
-        {
-            let essence = ct.split(';').next().unwrap_or("").trim();
-            if !essence.eq_ignore_ascii_case("text/event-stream") {
-                let _ = emit(
-                    SseSessionEvent::Failed("response is not text/event-stream".into()),
-                    &event_tx,
-                );
-                break 'connect;
-            }
+            .and_then(|ct| ct.split(';').next())
+            .is_some_and(|essence| essence.trim().eq_ignore_ascii_case("text/event-stream"));
+        if !is_event_stream {
+            set_terminal(
+                &terminal,
+                SseSessionEvent::Failed("response is not text/event-stream".into()),
+            );
+            return;
         }
         let mut response = response;
+        let mut stream_error: Option<String> = None;
         loop {
             tokio::select! {
                 biased;
-                cmd = cmd_rx.recv() => { let _ = cmd; break 'connect; }
+                _ = &mut close_rx => return,
                 chunk = response.chunk() => {
                     match chunk {
                         Ok(Some(bytes)) => {
@@ -1236,21 +1335,21 @@ async fn sse_task(
                                 Ok(events) => {
                                     for event in events {
                                         if event_tx.try_send(SseSessionEvent::Event(event)).is_err() {
-                                            let _ = event_tx.try_send(SseSessionEvent::Overflowed);
-                                            break 'connect;
+                                            set_terminal(&terminal, SseSessionEvent::Overflowed);
+                                            return;
                                         }
                                     }
                                 }
                                 Err(e) => {
-                                    let _ = emit(SseSessionEvent::Failed(e.to_string()), &event_tx);
-                                    break 'connect;
+                                    set_terminal(&terminal, SseSessionEvent::Failed(e.to_string()));
+                                    return;
                                 }
                             }
                         }
                         Ok(None) => break,
                         Err(e) => {
-                            // Transport loss: reconnect below handles it when opted in.
-                            let _ = sanitize(&redact_url_secrets(&e.to_string()), &secrets);
+                            let cleaned = sanitize_reqwest_error(e, &secret_refs);
+                            stream_error = Some(sanitize(&cleaned.to_string(), &secrets));
                             break;
                         }
                     }
@@ -1259,33 +1358,41 @@ async fn sse_task(
         }
         parser.finish();
         if !options.reconnect || attempt >= options.max_attempts {
-            break 'connect;
+            set_terminal(
+                &terminal,
+                match stream_error {
+                    Some(msg) => SseSessionEvent::Failed(msg),
+                    None => SseSessionEvent::Closed,
+                },
+            );
+            return;
         }
         attempt += 1;
         let base_ms = parser
             .retry_ms()
             .map(|ms| ms.clamp(100, 30_000))
             .unwrap_or_else(|| {
-                let exp = options.backoff.as_millis() as u64;
-                exp.saturating_mul(1u64 << attempt.min(6)).min(30_000)
+                let exp = u64::try_from(options.backoff.as_millis()).unwrap_or(u64::MAX);
+                exp.saturating_mul(1u64 << attempt.saturating_sub(1).min(6))
+                    .min(30_000)
             });
         let delay = Duration::from_millis(base_ms.max(1));
-        if !emit(
-            SseSessionEvent::Reconnecting {
+        if event_tx
+            .try_send(SseSessionEvent::Reconnecting {
                 attempt,
                 delay_ms: base_ms,
-            },
-            &event_tx,
-        ) {
-            break 'connect;
+            })
+            .is_err()
+        {
+            set_terminal(&terminal, SseSessionEvent::Overflowed);
+            return;
         }
         tokio::select! {
             biased;
-            cmd = cmd_rx.recv() => { let _ = cmd; break 'connect; }
+            _ = &mut close_rx => return,
             () = tokio::time::sleep(delay) => {}
         }
     }
-    let _ = event_tx.try_send(SseSessionEvent::Closed);
 }
 
 #[cfg(test)]
@@ -1350,7 +1457,31 @@ mod tests {
             ..Default::default()
         };
         let mut parser = SseParser::new(limits);
+        // Exact limit fits on a single line.
+        let exact = parser.feed(b"data: 12345678\n\n").unwrap();
+        assert_eq!(exact.len(), 1);
+        assert_eq!(exact[0].data, "12345678");
         assert!(parser.feed(b"data: 0123456789\n\n").is_err());
+    }
+
+    #[test]
+    fn parser_resets_bom_on_finish_and_handles_many_empty_data_lines_linearly() {
+        let mut parser = SseParser::new(ProtocolLimits::default());
+        let first = parser.feed(b"\xEF\xBB\xBFdata: a\n\n").unwrap();
+        assert_eq!(first[0].data, "a");
+        parser.finish();
+        let second = parser.feed(b"\xEF\xBB\xBFdata: b\n\n").unwrap();
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].data, "b");
+
+        let mut many = Vec::with_capacity(50_000 * 6 + 2);
+        for _ in 0..50_000 {
+            many.extend_from_slice(b"data:\n");
+        }
+        many.push(b'\n');
+        let events = parser.feed(&many).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].data.len(), 49_999);
     }
 
     #[test]
