@@ -1,6 +1,6 @@
 use crate::workspace::WorkspaceView;
 use fastman_core::{
-    ApiRequest, Auth, curl, export, import, openapi,
+    ApiRequest, Auth, curl, export, import, openapi, portable,
     security::{
         SanitizeSummary, SensitiveFieldFinding, collect_sensitive_request_findings,
         sanitize_request_credentials, summarize_sensitive_findings,
@@ -751,6 +751,23 @@ impl WorkspaceView {
         }
     }
 
+    pub(super) fn copy_portable_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match portable::export(self.current()) {
+            Ok(report) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(report.json));
+                self.set_status("Copied portable project JSON", false, cx);
+                if !report.warnings.is_empty() {
+                    window.open_dialog(cx, move |dialog, _, _| {
+                        dialog
+                            .title("Portable Export Warnings")
+                            .w(px(580.))
+                            .child(format_warnings(&report.warnings))
+                    });
+                }
+            }
+            Err(error) => self.set_status(format!("Cannot export project: {error:#}"), true, cx),
+        }
+    }
     fn finalize_collection_import(
         &mut self,
         report: import::ImportReport,

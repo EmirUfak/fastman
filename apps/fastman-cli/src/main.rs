@@ -2,14 +2,14 @@ mod chain;
 
 use anyhow::{Context, Result, bail};
 use fastman_core::{
-    HttpEngine, OsSecretStore, ProjectStore, export, import, openapi,
+    HttpEngine, OsSecretStore, ProjectStore, export, import, openapi, portable,
     security::{sanitize_terminal_body, sanitize_terminal_line, summarize_sensitive_findings},
 };
 use std::path::Path;
 
 fn usage() {
     eprintln!(
-        "Fastman CLI v{}\n\n  fastman-cli list\n  fastman-cli import-collection [--strip-secrets | --allow-plaintext-secrets] <export.json>\n  fastman-cli import-openapi [--apply] <spec.json|spec.yaml>\n  fastman-cli export-collection <project-id> [collection-id]\n  fastman-cli send [--raw | --output <new-file>] [--env <name-or-id>] <project-id> <request-id>\n  fastman-cli chain list --project <id> [--workspace <id>] [--json]\n  fastman-cli chain validate --project <id> --chain <id> --origin <origin> [--workspace <id>] [--trust-origin <origin>]... [--env <name-or-id>] [--json]\n  fastman-cli chain run --project <id> --chain <id> --origin <origin> [--workspace <id>] [--trust-origin <origin>]... [--env <name-or-id>] [--timeout-ms <0..300000>] [--fail-on-http-error] [--report <new-file>] [--json]\n  fastman-cli --version\n  fastman-cli --help\n\nimport-openapi previews by default; --apply saves a new project.\nexport-collection writes Postman v2.1 JSON to stdout.\n--output streams a successful response to a new file (unredacted, up to 512 MiB after decoding).\n\n--fail-on-http-error: fail on HTTP 4xx/5xx unless explicitly asserted.\nChain exit codes: 0 passed, 2 configuration/policy, 3 transport/timeout/cancellation, 4 assertion/HTTP status policy, 5 capture/missing dependency.\nProject data: FASTMAN_HOME or the OS local data directory /fastman",
+        "Fastman CLI v{}\n\n  fastman-cli list\n  fastman-cli import-collection [--strip-secrets | --allow-plaintext-secrets] <export.json>\n  fastman-cli import-openapi [--apply] <spec.json|spec.yaml>\n  fastman-cli export-collection <project-id> [collection-id]\n  fastman-cli export-portable <project-id> [--output <new-file>]\n  fastman-cli import-portable <file.fastman.json>\n  fastman-cli send [--raw | --output <new-file>] [--env <name-or-id>] <project-id> <request-id>\n  fastman-cli chain list --project <id> [--workspace <id>] [--json]\n  fastman-cli chain validate --project <id> --chain <id> --origin <origin> [--workspace <id>] [--trust-origin <origin>]... [--env <name-or-id>] [--json]\n  fastman-cli chain run --project <id> --chain <id> --origin <origin> [--workspace <id>] [--trust-origin <origin>]... [--env <name-or-id>] [--timeout-ms <0..300000>] [--fail-on-http-error] [--report <new-file>] [--json]\n  fastman-cli --version\n  fastman-cli --help\n\nimport-openapi previews by default; --apply saves a new project.\nexport-collection writes Postman v2.1 JSON to stdout.\nexport-portable writes deterministic Git-friendly Fastman JSON to stdout, or to a new file with --output (refuses existing files).\nimport-portable validates and saves a new project; it never overwrites an existing project ID.\n--output streams a successful response to a new file (unredacted, up to 512 MiB after decoding).\n\n--fail-on-http-error: fail on HTTP 4xx/5xx unless explicitly asserted.\nChain exit codes: 0 passed, 2 configuration/policy, 3 transport/timeout/cancellation, 4 assertion/HTTP status policy, 5 capture/missing dependency.\nProject data: FASTMAN_HOME or the OS local data directory /fastman",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -188,6 +188,75 @@ async fn main() -> Result<()> {
                 eprintln!("Warning: {}", sanitize_terminal_line(&warning));
             }
             println!("{}", report.json);
+        }
+        "export-portable" => {
+            let id = args.next().context("Missing project ID")?;
+            let mut output_path = None;
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "--output" => {
+                        if output_path.is_some() {
+                            bail!("--output cannot be specified more than once");
+                        }
+                        let value = args
+                            .next()
+                            .filter(|value| !value.starts_with("--") && !value.trim().is_empty())
+                            .context("Missing path after --output")?;
+                        output_path = Some(value);
+                    }
+                    s if s.starts_with("--output=") => {
+                        if output_path.is_some() {
+                            bail!("--output cannot be specified more than once");
+                        }
+                        let value = &s["--output=".len()..];
+                        if value.trim().is_empty() {
+                            bail!("--output path cannot be empty");
+                        }
+                        output_path = Some(value.to_owned());
+                    }
+                    other => bail!("Unexpected argument for export-portable: {other}"),
+                }
+            }
+            let project = store.load(&id)?;
+            let report = portable::export(&project)?;
+            for warning in report.warnings {
+                eprintln!("Warning: {}", sanitize_terminal_line(&warning));
+            }
+            match output_path {
+                Some(path) => {
+                    portable::write_new_atomic(Path::new(&path), &report.json)?;
+                    println!(
+                        "Exported {} ({}) to {}",
+                        sanitize_terminal_line(&project.name),
+                        project.id,
+                        sanitize_terminal_line(&path)
+                    );
+                }
+                None => print!("{}", report.json),
+            }
+        }
+        "import-portable" => {
+            let path = args
+                .next()
+                .context("Missing portable collection filename")?;
+            if let Some(extra) = args.next() {
+                bail!("Unexpected argument for import-portable: {extra}");
+            }
+            let input = import::read_import_file(Path::new(&path))?;
+            let project = portable::import(&input)?;
+            if store.load(&project.id).is_ok() {
+                bail!(
+                    "Project {} ({}) already exists; refusing to overwrite",
+                    project.id,
+                    sanitize_terminal_line(&project.name)
+                );
+            }
+            store.save_new(&project)?;
+            println!(
+                "Imported {} ({})",
+                sanitize_terminal_line(&project.name),
+                project.id
+            );
         }
         "send" => {
             let mut raw_output = false;

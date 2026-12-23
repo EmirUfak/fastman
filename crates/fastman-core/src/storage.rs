@@ -698,7 +698,7 @@ fn is_valid_project_file(path: &Path, expected_id: &str) -> bool {
     project.id == expected_id && validate_project(&project).is_ok()
 }
 
-fn validate_project(project: &Project) -> Result<()> {
+pub(crate) fn validate_project(project: &Project) -> Result<()> {
     if project.schema_version != SCHEMA_VERSION {
         bail!(
             "Unsupported project schema version {}",

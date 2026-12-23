@@ -27,7 +27,7 @@ pub(crate) fn valid_part_label(label: &str) -> bool {
     !label.trim().is_empty() && label.len() <= 255 && !label.chars().any(char::is_control)
 }
 
-fn valid_file_name(name: &str) -> bool {
+pub(crate) fn valid_file_name(name: &str) -> bool {
     valid_part_label(name)
         && !name.contains(['/', '\\', ':'])
         && !name.ends_with(['.', ' '])

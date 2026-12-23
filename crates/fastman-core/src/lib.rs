@@ -12,6 +12,7 @@ pub mod http;
 pub mod import;
 pub mod model;
 pub mod openapi;
+pub mod portable;
 pub mod secrets;
 pub mod security;
 pub mod storage;

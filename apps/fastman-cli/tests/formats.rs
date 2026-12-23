@@ -1,4 +1,4 @@
-use fastman_core::{Auth, ProjectStore, import};
+use fastman_core::{ApiRequest, Auth, ProjectStore, SecretRef, import};
 use std::{fs, net::TcpListener, process::Command};
 
 #[test]
@@ -101,4 +101,82 @@ fn rejected_openapi_import_does_not_create_a_workspace() {
         assert!(!output.status.success());
         assert_eq!(fs::read_dir(home.path()).unwrap().count(), 0);
     }
+}
+
+#[test]
+fn portable_export_import_round_trip_is_deterministic_and_secret_free() {
+    const SENTINEL: &str = "SENTINEL-SECRET-VALUE-1234567890";
+    let home = tempfile::tempdir().unwrap();
+    let home2 = tempfile::tempdir().unwrap();
+    let fixtures = tempfile::tempdir().unwrap();
+
+    let store = ProjectStore::at(home.path());
+    let mut project = store.create("Portable API").unwrap();
+    project.variables.insert("api_key".into(), SENTINEL.into());
+    project.secret_variables.insert(
+        "token".into(),
+        SecretRef::Env {
+            var: "API_TOKEN".into(),
+        },
+    );
+    let mut request = ApiRequest::new("GET", "List", "https://example.test/users");
+    request.auth = Auth::Bearer {
+        token: "{{token}}".into(),
+    };
+    project.collections[0].requests.push(request);
+    store.save(&project).unwrap();
+
+    let run = |home: &std::path::Path, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_fastman-cli"))
+            .env("FASTMAN_HOME", home)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let output_path = fixtures.path().join("api.fastman.json");
+    let output_str = output_path.to_str().unwrap();
+
+    let output = run(
+        home.path(),
+        &["export-portable", &project.id, "--output", output_str],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let content = fs::read_to_string(&output_path).unwrap();
+    assert!(!content.contains(SENTINEL));
+    assert!(content.contains("fastman-portable-collection"));
+    assert!(content.contains("Portable API"));
+
+    let again = run(
+        home.path(),
+        &["export-portable", &project.id, "--output", output_str],
+    );
+    assert!(!again.status.success());
+    assert_eq!(fs::read_to_string(&output_path).unwrap(), content);
+
+    let collision = run(home.path(), &["import-portable", output_str]);
+    assert!(!collision.status.success());
+    assert!(
+        String::from_utf8_lossy(&collision.stderr).contains("already exists"),
+        "{}",
+        String::from_utf8_lossy(&collision.stderr)
+    );
+
+    let imported = run(home2.path(), &["import-portable", output_str]);
+    assert!(
+        imported.status.success(),
+        "{}",
+        String::from_utf8_lossy(&imported.stderr)
+    );
+    let store2 = ProjectStore::at(home2.path());
+    let projects = store2.list().unwrap();
+    assert_eq!(projects.len(), 1);
+    assert_eq!(projects[0].id, project.id);
+
+    let stdout = run(home2.path(), &["export-portable", &project.id]);
+    assert!(stdout.status.success());
+    assert_eq!(String::from_utf8(stdout.stdout).unwrap(), content);
 }

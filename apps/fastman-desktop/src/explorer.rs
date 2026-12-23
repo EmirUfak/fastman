@@ -673,6 +673,7 @@ fn render_collection_row(
             let v2 = view_ctx.clone();
             let v_ren = view_ctx.clone();
             let v_export = view_ctx.clone();
+            let v_portable = view_ctx.clone();
             let id_export = id_menu.clone();
             let v_up = view_ctx.clone();
             let v_down = view_ctx.clone();
@@ -721,6 +722,13 @@ fn render_collection_row(
                     });
                 }),
             )
+            .item(PopupMenuItem::new("Copy Fastman Portable JSON").on_click(
+                move |_, window, cx| {
+                    let _ = v_portable.update(cx, |view, cx| {
+                        view.copy_portable_project(window, cx);
+                    });
+                },
+            ))
             .separator()
             .item(
                 PopupMenuItem::new("Move Up")

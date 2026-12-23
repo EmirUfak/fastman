@@ -19,6 +19,33 @@ Export uses saved request definitions and project variable defaults. It never re
 
 Warnings cover scripts, saved response examples, unsupported protocols and auth, unsupported body modes, disabled multipart parts, omitted uploads, folder-scoped variables, and other settings Fastman cannot represent. Binary and file bodies and file-backed multipart parts are omitted without reading any files. Postman export omits custom request timeout/TLS settings, environments, and chains. Requests that also belong to a chain are exported as individual requests in their collection; workflow steps, inputs, captures, assertions, and ordering are never emitted as a workflow.
 
+## Fastman portable collections (Git-friendly)
+
+Fastman's native portable format exports a whole project — collections, folders, requests, chains, environments, and variables — for ordinary Git workflows. Desktop: right-click a collection and choose **Copy Fastman Portable JSON**. CLI:
+
+```sh
+fastman-cli export-portable PROJECT_ID > api.fastman.json
+fastman-cli export-portable PROJECT_ID --output api.fastman.json
+fastman-cli import-portable api.fastman.json
+```
+
+Guarantees:
+
+- **Deterministic.** Stable IDs and schema version, sorted maps, preserved folder/request/step order, LF newlines, no timestamps. Repeat exports are byte-identical; one edit produces a small diff.
+- **Secret-safe.** The same boundary as Postman export: templates are never resolved and keychain/runtime values are never read. Credential variable values are omitted as secret references, literal auth is replaced with `{{FASTMAN_…}}` template references, and recognized literal credential fields are stripped. Arbitrary text can still contain unmarked secrets.
+- **Validated import.** The whole file is checked before anything is saved: format and schema version (future versions are rejected), stored-definition rules (duplicate IDs, chain references, folder depth, HTTP methods), template-only auth, single-filename upload names, and no plaintext credential variables.
+- **No clobber.** `--output` refuses an existing or symlinked destination and publishes atomically from a temporary file in the same directory. `import-portable` refuses an existing project ID; delete the project deliberately before importing a replacement.
+- **Local state stays out.** The file contains definitions only — no history, preferences, active environment, upload timestamps, or secrets. Keep machine-local data uncommitted:
+
+```gitignore
+fastman-data/
+.history/
+.env
+.fastman-download-*
+.fastman-portable-*
+```
+
+Commit only `*.fastman.json` files. A teammate clones, runs `import-portable` into a fresh workspace, and supplies secret values through their own environment/keychain. File-upload bodies are metadata only (name and length from the approved upload directory); file contents are not included or read. Binary bodies are stored as JSON byte arrays: deterministic, but verbose.
 ## OpenAPI
 
 In Desktop, use **Import → OpenAPI**, paste a 3.0 or 3.1 JSON/YAML document, and choose **Preview**. **Continue Import** saves a new project. CLI preview is read-only; `--apply` saves:
