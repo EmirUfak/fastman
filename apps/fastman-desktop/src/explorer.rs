@@ -1674,7 +1674,7 @@ mod tests {
             })
             .unwrap();
 
-        for size in [100, 1_000, 10_000] {
+        for size in [100, 1_000, 10_000, 100_000] {
             let mut project = Project::new("Explorer baseline");
             project.collections[0].requests = (0..size)
                 .map(|i| {

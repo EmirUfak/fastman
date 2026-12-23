@@ -1,7 +1,7 @@
 //! Opt-in scale baselines and cross-format regression fixtures (F08).
 //! Run: `cargo test --locked -p fastman-core --release --test scale -- --ignored --nocapture`.
 
-use fastman_core::{ApiRequest, Project, ProjectStore, curl, security};
+use fastman_core::{ApiRequest, Project, ProjectStore, curl, portable, security};
 use std::{
     collections::BTreeMap,
     time::{Duration, Instant},
@@ -57,7 +57,23 @@ fn storage_load_save_scale_baseline() {
         sample("list_resilient", ITERATIONS, || {
             store.list_resilient().unwrap();
         });
+        let exported = portable::export(&project).unwrap();
+        println!("portable export: {} bytes", exported.json.len());
+        sample("portable_export", ITERATIONS, || {
+            portable::export(&project).unwrap();
+        });
     }
+    // 100k generated requests serialize to ~36 MiB, past the 16 MiB project
+    // cap (MAX_PROJECT_BYTES in storage.rs): saving must reject, not truncate.
+    // In-memory 100k explorer scale is covered by the desktop baseline.
+    let root = tempfile::tempdir().unwrap();
+    let store = ProjectStore::at(root.path());
+    let error = store.save(&scale_project(100_000)).unwrap_err();
+    println!("\n100000 requests: save rejected: {error}");
+    assert!(
+        error.to_string().contains("exceeds maximum size"),
+        "{error}"
+    );
 }
 
 #[test]

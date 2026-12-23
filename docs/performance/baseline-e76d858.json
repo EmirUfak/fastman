@@ -1,0 +1,219 @@
+{
+  "schema_version": 1,
+  "provenance": {
+    "commit": "e76d858138c9d7c5424894bafec0473719ac6584",
+    "branch": "main",
+    "dirty": true,
+    "dirty_files": [
+      "M apps/fastman-desktop/src/explorer.rs",
+      " M crates/fastman-core/tests/performance.rs",
+      " M crates/fastman-core/tests/scale.rs",
+      "?? tools/performance-harness.py"
+    ],
+    "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)\nbinary: rustc\ncommit-hash: 0ef1bc386059596dada8fb65b50425aab2ea637a\ncommit-date: 2026-11-09\nhost: x86_64-unknown-linux-gnu\nrelease: 1.100.0\nLLVM version: 23.1.5",
+    "cargo": "cargo 1.100.0 (3acc79c0c 2026-11-05)",
+    "os": "Fedora Linux 45 (KDE Plasma Desktop Edition)",
+    "kernel": "Linux 7.3.10-300.fc45.x86_64 x86_64",
+    "cpu": "Intel(R) Core(TM) i7-10750H CPU @ 2.60GHz",
+    "cores": 12,
+    "cpu_governor": "performance",
+    "power": "state:               fully-charged; percentage:          100%",
+    "python": "3.15.3",
+    "curl": "curl 8.21.0 (x86_64-redhat-linux-gnu) libcurl/8.21.0 OpenSSL/4.0.4 zlib/1.3.1.zlib-ng brotli/1.2.1 zstd/1.6.0 libidn2/2.3.8 libpsl/0.23.1 libssh/0.12.2/openssl/zlib nghttp2/1.69.0 ngtcp2/1.22.1 nghttp3/1.19.0 mit-krb5/1.22.3 OpenLDAP/2.6.16",
+    "profile": "release (workspace Cargo.toml: strip=true, lto=thin, codegen-units=1)",
+    "features": "workspace defaults; RUSTFLAGS=None CARGO_BUILD_TARGET=None",
+    "generated_at": "2026-12-23T17:14:19.270045+00:00"
+  },
+  "targets_provisional": {
+    "cold_interactive_frame_ms": "<500 (label: process-start only here)",
+    "idle_private_memory_mib": "<50",
+    "idle_cpu_percent_of_one_core": "<0.5 (window: 60 s idle, one core = 100%)",
+    "open_request_ms": "<10",
+    "binary_mib": "<30",
+    "cancel_local_ms": "<100"
+  },
+  "binaries_head": {
+    "fastman-cli": {
+      "path": "target/release/fastman-cli",
+      "bytes": 10170856,
+      "mib": 9.7
+    },
+    "fastman-desktop": {
+      "path": "target/release/fastman-desktop",
+      "bytes": 54879640,
+      "mib": 52.337
+    }
+  },
+  "scenarios": {
+    "core_localhost_and_chain": {
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "-p",
+        "fastman-core",
+        "--release",
+        "--test",
+        "performance",
+        "--",
+        "--ignored",
+        "--nocapture"
+      ],
+      "exit_code": 0,
+      "duration_s": 10.365,
+      "stdout": "\nrunning 2 tests\nlocalhost HTTP: 20 warmup, 100 samples per payload\n       0 bytes: new connections: 1\nHttpEngine        0 bytes: p50 26.069\u00b5s, p95 41.082\u00b5s, p99 73.166\u00b5s (n=100)\n    1024 bytes: new connections: 0\nHttpEngine     1024 bytes: p50 32.243\u00b5s, p95 61.766\u00b5s, p99 62.504\u00b5s (n=100)\n  102400 bytes: new connections: 0\nHttpEngine   102400 bytes: p50 51.676\u00b5s, p95 89.414\u00b5s, p99 109.539\u00b5s (n=100)\nchain 10 steps: p50 1.895352ms, p95 1.983879ms, p99 2.001426ms (n=20)\n 2097151 bytes: new connections: 0\nHttpEngine  2097151 bytes: p50 443.511\u00b5s, p95 504.932\u00b5s, p99 539.148\u00b5s (n=100)\nraw TcpStream        0 bytes: p50 9.162\u00b5s, p95 9.475\u00b5s, p99 23.564\u00b5s (n=100)\nraw TcpStream     1024 bytes: p50 14.145\u00b5s, p95 15.125\u00b5s, p99 34.59\u00b5s (n=100)\nraw TcpStream   102400 bytes: p50 32.497\u00b5s, p95 34.638\u00b5s, p99 61.473\u00b5s (n=100)\nchain 100 steps: p50 4.961757ms, p95 5.037161ms, p99 5.037161ms (n=10)\nraw TcpStream  2097151 bytes: p50 360.148\u00b5s, p95 431.267\u00b5s, p99 440.504\u00b5s (n=100)\nHttpEngine     1024 binary bytes: p50 33.749\u00b5s, p95 38.707\u00b5s, p99 61.598\u00b5s (n=100)\nHttpEngine  1048576 binary bytes: p50 262.495\u00b5s, p95 319.85\u00b5s, p99 330.68\u00b5s (n=100)\nchain cancel at 50 ms (slow response): p50 51.132901ms, p95 52.004099ms, p99 52.246923ms (n=20)\nRSS before repeated runs: Some(11860) KiB\nRSS after 20x10-step runs: Some(11888) KiB\ntest chain_and_cancellation_latency ... ok\nHttpEngine slow (2 s server delay): p50 2.001890876s, p95 2.002091901s, p99 2.002091901s (n=5)\ntest localhost_request_latency ... ok\n\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.17s\n\n",
+      "stderr_tail": "    Finished `release` profile [optimized] target(s) in 0.16s\n     Running tests/performance.rs (target/release/build/fastman-core/54c82da851e3ccaa/out/performance-54c82da851e3ccaa)\n"
+    },
+    "core_storage_scale_and_portable": {
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "-p",
+        "fastman-core",
+        "--release",
+        "--test",
+        "scale",
+        "storage_load_save_scale_baseline",
+        "--",
+        "--ignored",
+        "--nocapture"
+      ],
+      "exit_code": 0,
+      "duration_s": 8.951,
+      "stdout": "\nrunning 1 test\n\n100 requests (36472 bytes on disk)\n                        load: 846.002\u00b5s total, 282\u00b5s/op\n                        save: 1.176397ms total, 392.132\u00b5s/op\n              list_resilient: 853.453\u00b5s total, 284.484\u00b5s/op\nportable export: 39184 bytes\n             portable_export: 358.755\u00b5s total, 119.585\u00b5s/op\n\n1000 requests (364072 bytes on disk)\n                        load: 7.365793ms total, 2.455264ms/op\n                        save: 10.170276ms total, 3.390092ms/op\n              list_resilient: 6.46873ms total, 2.156243ms/op\nportable export: 390184 bytes\n             portable_export: 3.079238ms total, 1.026412ms/op\n\n10000 requests (3658072 bytes on disk)\n                        load: 69.696183ms total, 23.232061ms/op\n                        save: 99.494013ms total, 33.164671ms/op\n              list_resilient: 70.412854ms total, 23.470951ms/op\nportable export: 3918184 bytes\n             portable_export: 31.049317ms total, 10.349772ms/op\n\n100000 requests: save rejected: Serialized project exceeds maximum size (16777216 bytes)\ntest storage_load_save_scale_baseline ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.43s\n\n",
+      "stderr_tail": "   Compiling fastman-core v0.4.1 (/prj/fastman/crates/fastman-core)\n    Finished `release` profile [optimized] target(s) in 8.49s\n     Running tests/scale.rs (target/release/build/fastman-core/b2c9e31f51091e7e/out/scale-b2c9e31f51091e7e)\n"
+    },
+    "desktop_explorer_baseline": {
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "-p",
+        "fastman-desktop",
+        "--release",
+        "explorer_filter_and_tree_preparation_baseline",
+        "--",
+        "--ignored",
+        "--nocapture"
+      ],
+      "exit_code": 0,
+      "duration_s": 0.531,
+      "stdout": "\nrunning 1 test\n\n100 requests\nfilter scan: 4.169\u00b5s, 10 matches\nrow metadata: 14.92\u00b5s, 40 visible rows: 177.946\u00b5s\n\n1000 requests\nfilter scan: 38.965\u00b5s, 100 matches\nrow metadata: 132.491\u00b5s, 40 visible rows: 301.906\u00b5s\n\n10000 requests\nfilter scan: 529.38\u00b5s, 1000 matches\nrow metadata: 1.699193ms, 40 visible rows: 1.486353ms\n\n100000 requests\nfilter scan: 5.91546ms, 10000 matches\nrow metadata: 18.883445ms, 40 visible rows: 15.109761ms\ntest explorer::tests::explorer_filter_and_tree_preparation_baseline ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 47 filtered out; finished in 0.22s\n\n",
+      "stderr_tail": "    Finished `release` profile [optimized] target(s) in 0.27s\n     Running unittests src/main.rs (target/release/build/fastman-desktop/9af4a4708d114369/out/fastman_desktop-9af4a4708d114369)\n"
+    },
+    "desktop_response_preview_small": {
+      "command": [
+        "/usr/bin/time",
+        "-f",
+        "PEAK_RSS_KIB %M",
+        "/prj/fastman/target/release/build/fastman-desktop/9af4a4708d114369/out/fastman_desktop-9af4a4708d114369",
+        "localhost_response_preview_performance",
+        "--ignored",
+        "--nocapture"
+      ],
+      "exit_code": 0,
+      "duration_s": 0.061,
+      "stdout": "\nrunning 1 test\nsmall: worker prepare 28.315\u00b5s, draw p95 25.596\u00b5s\ntest response_view::tests::localhost_response_preview_performance ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 47 filtered out; finished in 0.06s\n\n",
+      "stderr_tail": "127.0.0.1 - - [23/Dec/2026 20:14:39] \"GET / HTTP/1.1\" 200 -\nPEAK_RSS_KIB 22400\n"
+    },
+    "desktop_response_preview_json": {
+      "command": [
+        "/usr/bin/time",
+        "-f",
+        "PEAK_RSS_KIB %M",
+        "/prj/fastman/target/release/build/fastman-desktop/9af4a4708d114369/out/fastman_desktop-9af4a4708d114369",
+        "localhost_response_preview_performance",
+        "--ignored",
+        "--nocapture"
+      ],
+      "exit_code": 0,
+      "duration_s": 0.07,
+      "stdout": "\nrunning 1 test\njson: worker prepare 131.38\u00b5s, draw p95 275.569\u00b5s\ntest response_view::tests::localhost_response_preview_performance ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 47 filtered out; finished in 0.07s\n\n",
+      "stderr_tail": "127.0.0.1 - - [23/Dec/2026 20:14:39] \"GET / HTTP/1.1\" 200 -\nPEAK_RSS_KIB 23576\n"
+    },
+    "desktop_response_preview_large": {
+      "command": [
+        "/usr/bin/time",
+        "-f",
+        "PEAK_RSS_KIB %M",
+        "/prj/fastman/target/release/build/fastman-desktop/9af4a4708d114369/out/fastman_desktop-9af4a4708d114369",
+        "localhost_response_preview_performance",
+        "--ignored",
+        "--nocapture"
+      ],
+      "exit_code": 0,
+      "duration_s": 0.078,
+      "stdout": "\nrunning 1 test\nlarge: worker prepare 320.053\u00b5s, draw p95 307.666\u00b5s\ntest response_view::tests::localhost_response_preview_performance ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 47 filtered out; finished in 0.07s\n\n",
+      "stderr_tail": "127.0.0.1 - - [23/Dec/2026 20:14:39] \"GET / HTTP/1.1\" 200 -\nPEAK_RSS_KIB 23836\n"
+    }
+  },
+  "startup": {
+    "cli_version_process_start": {
+      "scenario": "fastman-cli --version process start (NOT first interactive frame)",
+      "first_run_ms": 6.2,
+      "warm_median_ms": 0.728,
+      "warm_p95_ms": 0.792,
+      "warm_min_ms": 0.645,
+      "runs": 21,
+      "samples_ms": [
+        6.2,
+        0.882,
+        0.783,
+        0.79,
+        0.708,
+        0.744,
+        0.72,
+        0.743,
+        0.645,
+        0.698,
+        0.777,
+        0.663,
+        0.745,
+        0.749,
+        0.696,
+        0.703,
+        0.715,
+        0.736,
+        0.691,
+        0.792,
+        0.719
+      ]
+    }
+  },
+  "unsupported": [
+    {
+      "scenario": "fastman-desktop size delta vs 8717873",
+      "reason": "desktop baseline build skipped (full GPUI rebuild); CLI delta measured only"
+    },
+    {
+      "scenario": "desktop cold/warm startup to first interactive frame",
+      "reason": "headless harness: no interactive GUI launch; process-start (CLI) is labelled separately and GPUI draws are headless TestAppContext costs, not interactive latency"
+    },
+    {
+      "scenario": "desktop idle CPU + RSS/private memory",
+      "reason": "requires a running interactive GUI session; no DISPLAY/WAYLAND launch attempted"
+    },
+    {
+      "scenario": "open-request latency in GUI (open saved request)",
+      "reason": "interactive action; core HttpEngine localhost numbers are the transport proxy recorded in core_localhost_and_chain"
+    },
+    {
+      "scenario": "explorer search/scroll interactive frame p95 (60 Hz)",
+      "reason": "headless GPUI harness measures filter scan, row metadata, and 40 visible headless draws; not interactive scroll/frame latency"
+    },
+    {
+      "scenario": "competitor comparison",
+      "reason": "no pinned competitor revision/binary available in this environment; recorded unsupported instead of estimating"
+    }
+  ],
+  "binaries_baseline": {
+    "fastman-cli": {
+      "commit": "8717873",
+      "build_exit_code": 0,
+      "duration_s": 5.206,
+      "bytes": 9072216,
+      "mib": 8.652
+    }
+  }
+}
