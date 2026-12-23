@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-23
+
 ### Added
 - **Bounded, redacted request history:** Added workspace-local Desktop **History** recording attempted requests, downloads, and chain steps as allowlisted typed metadata only (never URLs, names, headers, cookies, bodies, captures, error text, or credentials), capped at 1,000 attempts, 30 days, and 256 KiB under `.history/`, with workspace/project/request/chain filters, confirmed current-definition **Replay**, **Clear history**, **Disable**, and disabled-on-corruption recovery.
 - **Conditional and parallel workflows (`v2` chains):** Added DAG scheduling (`depends_on`, typed `condition`, and `finalizer` cleanup phases) with up to 4 concurrent isolated branches, separate 5-second interruptible finalizer budgets, and definition-ordered CLI reports (`completion_index`, `finalizer`). Legacy linear (`v1`) chains keep existing behavior.
@@ -17,6 +19,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Desktop chain debugger:** Added pause/resume at step boundaries, queued and cancelled states, capture types, opt-in in-memory response excerpts, and editor validation/duplication.
 - **Deterministic response assertions:** Added status ranges, header presence, JSON Pointer existence/type/numeric/substring checks, body-size checks, per-step `continue_on_failure` without publishing failed captures, and `chain run --fail-on-http-error` (exit code 4).
 - **Native Windows and Linux release packaging:** Extended CI and tagged releases to build, test, and package both Windows x86_64 (`.exe` + license ZIP) and Linux x86_64 (`.tar.gz` with licenses), with SHA-256 sidecars verified before publishing.
+- **Deterministic portable export/import:** Added Git-friendly, credential-stripped project export (`fastman-cli export-portable`, Desktop copy-portable-JSON) and validating import (`import-portable`) that never overwrites an existing project ID. Repeat exports are byte-identical.
+- **Bounded WebSocket and SSE sessions:** Added `ws`/`sse` saved-request protocols with a desktop stream panel and CLI JSON-lines sessions (`--send`/`--send-hex`/`--wait-for`, opt-in bounded SSE reconnect honoring `retry:` and `Last-Event-ID`). Payloads are memory-only and secret-redacted; destinations such as `send`, Postman export, and cURL export refuse streaming requests.
+- **Reproducible performance harness:** Added `tools/performance-harness.py` and documented the recorded Linux baseline, measurement methods, and unsupported scenarios in [performance notes](docs/performance-notes.md).
 
 ### Changed
 - **CLI `send` stdout format (breaking):** `fastman-cli send` now reports header/body timing and decoded vs captured byte counts, and bounds stdout (including `--raw`) to the 48 KiB text / 256-byte hex preview. Use `fastman-cli send --output <new-file>` to save complete response bodies.
@@ -124,7 +129,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Documentation & CI**:
   - Architecture, build, testing/benchmarking, security model, schema format, roadmap, and GitHub Actions CI for headless core and CLI.
 
-[Unreleased]: https://github.com/EmirUfak/fastman/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/EmirUfak/fastman/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/EmirUfak/fastman/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/EmirUfak/fastman/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/EmirUfak/fastman/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/EmirUfak/fastman/compare/v0.3.0...v0.3.1

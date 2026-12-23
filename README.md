@@ -2,7 +2,7 @@
 
 **A native, local-first API client for building and sending HTTP requests, written in Rust with GPUI Kit.**
 
-> Status: **v0.4.1**, an early open-source preview. Expect rough edges and breaking changes before 1.0. See the [changelog](CHANGELOG.md).
+> Status: **v0.5.0**, an early open-source preview. Expect rough edges and breaking changes before 1.0. See the [changelog](CHANGELOG.md).
 
 ![Fastman desktop workbench](assets/screenshot.png)
 
@@ -29,10 +29,15 @@ The [release workflow](.github/workflows/release.yml) publishes only after the t
 The files are distributed without a publisher signature. Windows SmartScreen may warn. Verify the SHA-256 before extracting or running a download:
 
 ```powershell
-Get-FileHash .\fastman-desktop-<tag>-windows-x86_64.exe -Algorithm SHA256
+Get-FileHash .\fastman-desktop-v0.5.0-windows-x86_64.exe -Algorithm SHA256
 ```
 
-Compare the Windows output to the matching `.sha256` file. On Linux, run `sha256sum --check <archive>.sha256` beside the downloaded files. Extract a verified Linux archive with `tar -xzf <archive>`; it preserves the executable bit.
+Compare the Windows output to the matching `.sha256` file. On Linux, run these commands beside the downloaded files:
+
+```sh
+archive=fastman-desktop-v0.5.0-linux-x86_64-unsigned.tar.gz
+sha256sum --check "$archive.sha256" && tar -xzf "$archive"
+```
 
 ## Quick start (from source)
 
@@ -93,6 +98,8 @@ cargo run -p fastman-cli -- list
 cargo run -p fastman-cli -- import-collection ./my_collection.json
 cargo run -p fastman-cli -- import-openapi [--apply] ./openapi.yaml
 cargo run -p fastman-cli -- export-collection <project-uuid> [collection-uuid] > collection.json
+cargo run -p fastman-cli -- export-portable <project-uuid> [--output <new-file>]
+cargo run -p fastman-cli -- import-portable <file.fastman.json>
 cargo run -p fastman-cli -- send [--raw] [--env <name-or-id>] [--output <new-file>] <project-uuid> <request-uuid>
 cargo run -p fastman-cli -- ws [--env <name-or-id>] [--send <text>]... [--send-hex <hex>]... [--wait-for <text>] [--timeout-ms <ms>] <project-uuid> <request-uuid>
 cargo run -p fastman-cli -- sse [--env <name-or-id>] [--event <type>] [--wait-for <text>] [--timeout-ms <ms>] [--reconnect] <project-uuid> <request-uuid>
@@ -112,6 +119,10 @@ For a CI smoke check against a localhost fixture with fake secrets, run:
 ```sh
 cargo test --locked -p fastman-cli --test cli chain_exit_codes_environment_and_redacted_summaries
 ```
+
+### Example workflow: login → authenticated → cleanup
+
+A runnable fake-credentials demo ships in [examples/workflow-demo](examples/workflow-demo/README.md): import the portable project, validate, and run a five-step chain (login with cookie+token capture → authenticated `/auth/me` → create → read → `always_run` cleanup) against the local [test-api fixture](tools/test-api/README.md). Expected: `chain run --json` reports `passed` with exit code 0, and the created item is gone afterwards. No real secrets are involved, and portable import rejects literal passwords by design — against real APIs, reference `Secret`/`Env` variables instead (see [security model](SECURITY.md#security-model--known-caveats)).
 
 ### Conditional workflows
 
@@ -196,22 +207,28 @@ Filter by workspace, project, request, or chain, or **Replay** (after confirmati
 | cURL import | Yes (file `@path` arguments rejected safely) | — |
 | WebSocket / SSE sessions | Protocol selector, connect/send/disconnect panel, opt-in SSE reconnect | `ws` / `sse` bounded sessions with JSON-line output |
 | Copy as cURL (redacted by default) | Yes | — |
+| Portable project export/import (deterministic, credential-stripped) | Copy portable JSON to clipboard | `export-portable`, `import-portable` |
+
+## Performance
+
+Measured numbers live in [docs/performance-notes.md](docs/performance-notes.md) with a reproducible harness — no unmeasured speed claims are made here. The recorded Linux baseline (`e76d858`, Intel i7-10750H, release builds) measured: CLI binary 9.700 MiB (8.652 MiB at `8717873`), desktop binary 52.337 MiB; localhost `HttpEngine` p50 26 µs at 0 B / 444 µs at 2 MiB vs a raw `TcpStream` client on the same fixture; 100-step chain p50 4.96 ms; and local cancellation returning ~1–2 ms after a 50 ms cancel signal (~51 ms total elapsed). GUI first-frame latency, idle CPU/memory, and competitor comparisons are recorded as unsupported headless rather than estimated. Reproduce locally with `python3 tools/performance-harness.py --build-release`; raw results land in `docs/performance/baseline-<sha>.json`.
 
 ## Current limitations
 
 The following are **not implemented yet**:
 
 - **Requests:** OAuth 2.0, Digest, and AWS SigV4 auth; proxy and client-certificate configuration.
-- **Protocols:** GraphQL tooling and gRPC (WebSocket and SSE sessions are supported; see Streaming requests).
+- **Protocols:** GraphQL tooling and gRPC (GraphQL over plain HTTP works today; WebSocket and SSE sessions are supported, see Streaming requests).
 - **Automation:** scripted tests and full collection runners. Fastman supports declarative request chains with checks and captures, and will never execute JavaScript.
 - **Data:** unbounded streaming display in the response viewer (responses up to 512 MiB can be streamed to a file via **Download…** or `send --output`; see [RESPONSES.md](RESPONSES.md)).
 - **Distribution:** installers, publisher signing, and an automatic updater.
+- **Deferred until there is real demand:** a scripting DSL or plugin system, and embedded Git. Fastman deliberately executes no scripts; workflows are declarative chains.
 
 ## Repository layout
 
 ```text
 apps/fastman-desktop/   GPUI workbench: explorer, request and response views
-apps/fastman-cli/       Headless list, import, export, and send
+apps/fastman-cli/       Headless list, import, export, send, chains, ws/sse sessions
 crates/fastman-core/    GUI-free domain model, storage, HTTP, templates, import, and cURL
 .cargo/                 Shared Cargo aliases for formatting, lint, test, and check commands
 .github/                CI, release workflow, and issue/PR templates
